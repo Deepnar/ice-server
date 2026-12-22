@@ -12,7 +12,7 @@ else `docker compose up -d postgres` and wait; then `create_core()` with the
 lease-checked runtime (standby when the app owns maintenance — never a second
 maintenance dispatcher). On shutdown the core stops but docker LINGERS
 (postgres idles at ~zero cost; the next session attaches instantly);
-`./stop_ice` / the packaged app remain the explicit all-the-way-down paths.
+`ice stop` is the explicit all-the-way-down path.
 
 D8: writes apply immediately + journal — every tool call logs an
 `mcp_tool_call` event (the E5 pull-discipline telemetry) and graph writes
@@ -108,7 +108,7 @@ async def _lifespan(server):
         _core = None
         # D6 linger: docker stays up — next session attaches instantly.
         logger.info("ice_core_linger", docker="left-up",
-                    note="./stop_ice remains the explicit all-the-way-down path")
+                    note="`ice stop` stops everything")
 
 
 mcp = FastMCP(

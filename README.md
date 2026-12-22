@@ -1,6 +1,15 @@
 <div align="center">
 
-# ICE
+<pre>
+██╗ ██████╗███████╗
+██║██╔════╝██╔════╝
+██║██║     █████╗  
+██║██║     ██╔══╝  
+██║╚██████╗███████╗
+╚═╝ ╚═════╝╚══════╝
+</pre>
+
+### Infinite Context Engine
 
 **A memory for your AI, on your own computer. It remembers across chats, for months.**
 
@@ -8,6 +17,7 @@
 
 > **Came from a paper?** The code, experiments and results of *Rashomon Recall* and *LSREP* are in
 > [ice-research](https://github.com/Deepnar/ice-research). This repository is the server you can install and use.
+> To test ICE, or any other memory, see [LSREP](https://github.com/Deepnar/lsrep).
 
 **Being built.** The server works and is being tested; the chat app and the terminal app come next.
 [The design](https://github.com/Deepnar/ice-research/blob/main/docs/specs/R3_server_design.md).
