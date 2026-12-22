@@ -8,17 +8,21 @@ without blocking the event loop or triggering race conditions.
 import asyncio
 import hashlib
 import json
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 import httpx
 import structlog
 from fastapi import BackgroundTasks, Depends, FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
+from src.api import client_chat
+from src.api.answers import collect, only_the_answer, used_memories
 from src.api.chat_commands import command_sse_stream, try_handle
 from src.api.config import settings
 from src.api.context_ledger import effective_memory_budget
@@ -36,7 +40,7 @@ from src.api.memory_decision import (
 )
 from src.api.memory_preparation import prepare_memory_context
 from src.api.prompt_assembler import bookmarked_turn_texts
-from src.api.routers import memory_slots, user_control
+from src.api.routers import chats, memory_slots, user_control
 from src.classifier.classifier import PyTorchClassifier
 from src.memory.conversation_stats import conversation_pressure
 from src.memory.models import Conversation, EpisodicMemory, MemorySlot
@@ -48,11 +52,13 @@ from src.model_registry.registry import (
     find_best_model,
     get_fallback_model,
     get_model_context_window,
+    load_registry,
 )
 from src.model_registry.runtime_probe import log_window_truth, serving_window
 from src.retrieval.timescope import detect_timescope, to_scope_dict
 from src.services.scoping import resolve_retrieval_scope
 
+PAGE = Path(__file__).resolve().parents[1] / "web" / "index.html"
 logger = structlog.get_logger("ice.api")
 classifier: Optional[PyTorchClassifier] = None
 core: Optional[ICECore] = None
@@ -80,6 +86,22 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+
+
+@app.middleware("http")
+async def only_this_computer(request: Request, call_next):
+    """No other website may use this server through the person's own browser: neither under a name of its own, nor from its pages."""
+    host = request.headers.get("host", "")
+    names = {n.strip() for n in settings.allowed_hosts.split(",")}
+    origin = request.headers.get("origin")
+    if "*" not in names and re.sub(r":\d+$", "", host) not in names:
+        return JSONResponse({"error": "ICE does not answer to this address (allowed_hosts)."}, status_code=403)
+    if origin and origin.split("://", 1)[-1] != host:
+        return JSONResponse({"error": "ICE does not take requests from other websites."}, status_code=403)
+    return await call_next(request)
+
+
+app.include_router(chats.router)
 app.include_router(memory_slots.router)
 app.include_router(user_control.router)
 
@@ -87,6 +109,24 @@ app.include_router(user_control.router)
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/doctor")
+def doctor():
+    """What works and what is missing, each with what to do about it."""
+    from src.services.doctor import check
+    return check()
+
+
+@app.get("/v1/models")
+def models():
+    return client_chat.model_list(load_registry()["models"], settings.default_fallback_model)
+
+
+@app.get("/", include_in_schema=False)
+def page():
+    """The plain chat page. It uses only the addresses any app can use."""
+    return FileResponse(PAGE)
 
 
 def _salvage_content(line: str) -> Optional[str]:
@@ -202,6 +242,7 @@ async def store_turn_async(
     is_private: bool = False,
     predicted_prompt_tokens: int = 0,
     generation_state: Optional[dict] = None,
+    memories: Optional[list] = None,
 ):
     """Async post-flight task.
 
@@ -308,6 +349,7 @@ async def store_turn_async(
             lossless_flag=None,          # NULL = not yet evaluated
             raw_text=f"User: {user_message}\n\nAssistant: {full_assistant_text}",
             source_spans=chat_provenance(user_message, full_assistant_text),
+            memories_used=memories or None,
             summary_text=None,
             embedding=embedding_list,
             decay_score=1.0,
@@ -367,8 +409,11 @@ async def chat_completions(
     db: Session = Depends(get_db),
 ):
     body = await request.json()
-    messages = body.get("messages", [])
+    asked = client_chat.read(body.get("messages"))
+    messages, user_message = asked.messages, asked.message
     model_name = body.get("model", "default")
+    streamed = body.get("stream", False) is True
+    with_events = request.headers.get("X-ICE-Events") == "1"
 
     correlation_id = str(uuid.uuid4())
     log = logger.bind(correlation_id=correlation_id)
@@ -378,12 +423,6 @@ async def chat_completions(
     if core is not None and core.runtime is not None:
         core.runtime.note_user_activity()
 
-    user_message = ""
-    for msg in reversed(messages):
-        if msg.get("role") == "user":
-            user_message = msg.get("content", "")
-            break
-
     if not user_message:
         log.warning("No user message found in request")
         return JSONResponse(
@@ -391,23 +430,13 @@ async def chat_completions(
             content={"error": "No user message found in the request."},
         )
 
+    if client_chat.is_apps_own_job(request.headers, asked):
+        log.info("apps_own_job", stored=False)
+        return await pass_through(messages, model_name, streamed)
+
     # G26: conversation + scope must resolve BEFORE classification —
-    # classify() reads conversation_id for its CL7 context prefix (this block
-    # previously sat ~40 lines below the classify call, a C16-reorder
-    # casualty: UnboundLocalError on every request).
-    conversation_id_str = request.headers.get("X-ICE-Conversation-ID")
-    if conversation_id_str:
-        conversation_id = uuid.UUID(conversation_id_str)
-        conversation = db.query(Conversation).filter_by(id=conversation_id).first()
-        if not conversation:
-            conversation = Conversation(id=conversation_id)
-            db.add(conversation)
-            db.commit()
-    else:
-        conversation = Conversation()
-        db.add(conversation)
-        db.commit()
-        conversation_id = conversation.id
+    # classify() reads conversation_id for its CL7 context prefix.
+    conversation_id = (await asyncio.to_thread(client_chat.resolve, db, request.headers, asked)).id
 
     # ── Scope from conversation metadata ──
     # C6: built by the shared resolver (services/scoping.py), which the MCP
@@ -432,21 +461,10 @@ async def chat_completions(
             conv_row, user_message, scope,
         )
         if cmd_result is not None:
-            return StreamingResponse(
-                command_sse_stream(cmd_result["text"]),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-ICE-Conversation-ID": str(conversation_id),
-                },
-            )
+            return await respond(command_sse_stream(cmd_result["text"]), "ice-commands", streamed, conversation_id)
 
     # CL7: classifier will fetch & truncate the last 3 turns internally
-    result = classifier.classify(
-        user_message,
-        conversation_id=str(conversation_id),
-    )
+    result = await asyncio.to_thread(classifier.classify, user_message, conversation_id=str(conversation_id))
 
     # T2: deterministic temporal-intent detection (joint-gated on the
     # classification signals). A non-current TimeScope rides inside the scope
@@ -562,7 +580,7 @@ async def chat_completions(
     # B2: one principled, classifier-trusting decision replaces the old hard
     # overrides (turn_count>10 / conf<0.95 / creative / referential). Prefers
     # memory, never forces it. Weights are settings (re-tuned after B1).
-    turn_count, total_tokens = conversation_pressure(db, conversation_id)
+    turn_count, total_tokens = await asyncio.to_thread(conversation_pressure, db, conversation_id)
 
     mem_decision = decide_memory_retrieval(
         result, turn_count=turn_count, total_tokens=total_tokens, settings=settings,
@@ -628,7 +646,8 @@ async def chat_completions(
     fragments = evidence_after_eviction(fragments, plan)
     episodic_frags = [f for f in fragments if f.source_type == "episodic"]
     procedural_frags = [f for f in fragments if f.source_type == "procedural"]
-    record_graph_access(db, fragments, stage="prompt_prepared")
+    await asyncio.to_thread(record_graph_access, db, fragments, stage="prompt_prepared")
+    memories = await asyncio.to_thread(used_memories, db, fragments)
 
     log.info("prompt_measured", prompt_tokens=prompt_tokens,
              total_budget=total_budget, model=model_name,
@@ -696,6 +715,9 @@ async def chat_completions(
             "total_tokens": sum(f.token_count for f in fragments),
         })
 
+        # SSE: the memories themselves, as the prompt holds them
+        yield sse_event("memories", {"conversation_id": str(conversation_id), "memories": memories})
+
         # SSE: generating
         yield sse_event("generating", {"model": model_to_use})
 
@@ -751,6 +773,8 @@ async def chat_completions(
                 log.error("streaming_failed", model=model_to_use,
                           error_type=type(e).__name__)
                 yield sse_event("degraded", {"reason": "streaming_error"})
+            if generation_state["complete"]:       # before the app sees the end: its own jobs about this exchange come next
+                client_chat.ended(user_message, _parse_sse_text("\n".join("".join(x) for x in raw_stream_segments))[0])
         finally:
             if core is not None and core.runtime is not None:
                 core.runtime.generation_finished()
@@ -769,14 +793,35 @@ async def chat_completions(
         is_private=is_private_conversation,
         predicted_prompt_tokens=prompt_tokens,
         generation_state=generation_state,
+        memories=memories,
     )
+    return await respond(generate(), model_to_use, streamed, conversation_id, with_events)
 
-    return StreamingResponse(
-        generate(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-ICE-Conversation-ID": str(conversation_id),
-        },
-    )
+
+async def respond(chunks, model: str, streamed: bool, conversation_id=None, with_events: bool = False):
+    """The answer as the app asked for it: a stream, or one JSON object. ICE's own events go only to an app that asks for them."""
+    headers = {} if conversation_id is None else {"X-ICE-Conversation-ID": str(conversation_id)}
+    if not streamed:
+        answer = await collect(chunks, model)
+        return JSONResponse(answer, status_code=502 if "error" in answer else 200, headers=headers)
+    return StreamingResponse(chunks if with_events else only_the_answer(chunks), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", **headers})
+
+
+async def pass_through(messages: list, model: str, streamed: bool):
+    """An app's own small job, straight to the model: no memory in, nothing stored."""
+    if model in ("ice-proxy", "default"):
+        model = get_fallback_model()
+    window = await asyncio.to_thread(serving_window, model, get_model_context_window(model))
+
+    async def chunks():
+        spec = build_generation_request(model, messages, count_tokens_messages(messages), window, settings.ollama_base_url, True)
+        timeout = httpx.Timeout(settings.foreground_read_timeout_seconds, connect=10.0)
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client, client.stream("POST", spec.url, json=spec.body) as response:
+                async for chunk in stream_generation_response(response, spec, {}):
+                    yield chunk
+        except (httpx.HTTPError, UpstreamGenerationError) as e:
+            logger.error("apps_own_job_failed", model=model, error_type=type(e).__name__)
+            yield sse_event("degraded", {"reason": getattr(e, "reason", "model_unreachable")})
+    return await respond(chunks(), model, streamed)

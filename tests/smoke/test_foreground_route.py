@@ -17,12 +17,12 @@ from src.memory.models import Conversation, EpisodicMemory
 
 
 class _Request:
-    def __init__(self, conversation_id, model="controlled-local"):
-        self.headers = {"X-ICE-Conversation-ID": str(conversation_id)}
+    def __init__(self, conversation_id, model="controlled-local", events=True):
+        self.headers = {"X-ICE-Conversation-ID": str(conversation_id), **({"X-ICE-Events": "1"} if events else {})}
         self.model = model
 
     async def json(self):
-        return {"model": self.model, "messages": [
+        return {"model": self.model, "stream": True, "messages": [
             {"role": "user", "content": "What is one plus one?"}]}
 
 
@@ -105,16 +105,17 @@ def test_route_native_stream_and_failure_postflight(monkeypatch):
             await response.body_iterator.aclose()
     asyncio.run(cancel_status())
     assert active['count'] == 0  # Status cancellation cannot block the GPU lane.
-    async def cancel_generation():
+    async def cancel_generation(events):
         with SessionLocal() as db:
-            response = await main.chat_completions(_Request(midstream_id), BackgroundTasks(), db)
+            response = await main.chat_completions(_Request(midstream_id, events=events), BackgroundTasks(), db)
             async for chunk in response.body_iterator:
                 if 'Two.' in chunk:
                     assert active['count'] == 1
                     await response.body_iterator.aclose()
                     break
-    asyncio.run(cancel_generation())
-    assert active['count'] == 0
+    for events in (True, False):                     # ICE's own app, and any other
+        asyncio.run(cancel_generation(events))
+        assert active['count'] == 0
     success = asyncio.run(run(success_id))
     assert "Two." in success and "data: [DONE]" in success
     assert requests[-1].url.path == "/api/chat"

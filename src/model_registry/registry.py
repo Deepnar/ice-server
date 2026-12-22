@@ -24,7 +24,8 @@ from src.workers.bg_client_factory import (
 # `get_fallback_model()` silently dropped to `settings.default_fallback_model`
 # — measured 2026-08-03 handing a whole evaluation run the broken qwen2.5:7b
 # quant while every log line looked normal.
-REGISTRY_PATH = resolve("models/model_registry.json")
+# ICE_DATA: where a packaged ICE keeps what must outlive an update (in a container the install folder does not).
+REGISTRY_PATH = os.path.join(os.environ["ICE_DATA"], "model_registry.json") if os.environ.get("ICE_DATA") else resolve("models/model_registry.json")
 
 # Mapping from Hugging Face tags to ICE topic labels
 HF_TOPIC_MAP = {

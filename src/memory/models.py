@@ -38,6 +38,7 @@ class Conversation(Base):
     # readable only where it is currently enabled), resolved in
     # services/scoping.py and enforced by C6's existing exclusion filter.
     kind = Column(Text, nullable=False, default="chat", server_default="chat")
+    title = Column(Text, nullable=True)           # what a chat list shows: the first message, until the person renames it
     # none | auto | project | manual — the vocabulary is enforced by
     # services.scoping.VALID_SCOPE_TYPES; an unknown string used to be stored
     # verbatim and degrade silently to 'auto' (C6).
@@ -63,6 +64,16 @@ class Conversation(Base):
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id"), nullable=True)
 
     episodic_turns = relationship("EpisodicMemory", back_populates="conversation")
+
+
+class ChatKey(Base):
+    """The names a chat is recognised by when an app does not send its id (src/api/client_chat.py): one per message."""
+    __tablename__ = "chat_keys"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    key = Column(Text, nullable=False, index=True)
+    conversation_id = Column(UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
 class EpisodicMemory(Base):
@@ -96,6 +107,7 @@ class EpisodicMemory(Base):
     lossless_flag = Column(Boolean, nullable=True)  # NULL = not yet evaluated
     raw_text = Column(Text, nullable=False)
     source_spans = Column(JSONB, nullable=True)  # writer-supplied role offsets + raw hash
+    memories_used = Column(JSONB, nullable=True)  # what the answer was given: [{kind, text, conversation_id, when}]
     summary_text = Column(Text, nullable=True)
     # C1: measured fraction of the turn's must-preserve terms (NER entities +
     # figures + identifiers) retained by summary_text. Read-time representation
