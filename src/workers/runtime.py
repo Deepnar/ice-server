@@ -210,6 +210,9 @@ class MaintenanceRuntime:
         self.standby = False   # E7 D6: deferred to another process's runtime
 
         self._gpu_lane = asyncio.Semaphore(1)
+        self._waiting_since: dict[str, float] = {}   # when each queued event job first asked to run
+        self._caught_up = False                      # exchanges an earlier process left unprocessed have been queued
+        self._overdue_running = 0                    # event jobs that waited too long and now run whatever happens
         # Set once the background model has been unloaded on this idle stretch;
         # cleared the moment any job runs, so the next quiet period releases
         # again. Without it `_pump` would POST an unload on every tick.
@@ -328,8 +331,14 @@ class MaintenanceRuntime:
         moment the user does anything, rather than waiting out the 90-second
         activity threshold that gates *starting* one.
         """
+        if self._overdue_running:
+            return False
         return (self._generation_inflight > 0
                 or self._idle_seconds() <= settings.job_yield_grace_seconds)
+
+    def _waited_too_long(self, name: str, kwargs: dict) -> bool:
+        since = self._waiting_since.get(_job_key(name, kwargs))
+        return since is not None and time.monotonic() - since > settings.background_longest_wait_seconds
 
     def _gpu_ready(self, for_event: bool) -> bool:
         if self._generation_inflight:
@@ -364,6 +373,7 @@ class MaintenanceRuntime:
                 logger.debug("maintenance_duplicate_enqueue", job=job_name)
                 return
             self._queued_keys.add(key)
+            self._waiting_since.setdefault(key, time.monotonic())
             self._queue.append((job_name, kwargs, 0))
             depth = len(self._queue)
         if depth > self.QUEUE_DEPTH_WARN:
@@ -413,6 +423,11 @@ class MaintenanceRuntime:
                         logger.info("maintenance_runtime_promoted")
                 if not self.standby:
                     await asyncio.to_thread(self._lease_stamp)
+                    if not self._caught_up:
+                        # Once, by whichever runtime owns the store, at start or on taking over from one that crashed.
+                        from src.workers.recovery import requeue_unprocessed
+                        await asyncio.to_thread(requeue_unprocessed, self._db_factory, self)
+                        self._caught_up = True
                 await self._pump()
             except Exception as exc:
                 # The tick must never die (job errors are contained in
@@ -476,7 +491,7 @@ class MaintenanceRuntime:
             self._queue.clear()
         for name, kwargs, attempt in items:
             spec = self._jobs[name]
-            if spec.lane == "gpu" and not self._gpu_ready(for_event=True):
+            if spec.lane == "gpu" and not self._gpu_ready(for_event=True) and not self._waited_too_long(name, kwargs):
                 kept.append((name, kwargs, attempt))
                 continue
             self._spawn(name, kwargs, attempt, source="event")
@@ -528,7 +543,8 @@ class MaintenanceRuntime:
         lane = self._gpu_lane if spec.lane == "gpu" else self._cpu_lane
         try:
             async with lane:
-                if spec.lane == "gpu" and not self._gpu_ready(for_event=source == "event"):
+                overdue = source == "event" and self._waited_too_long(name, kwargs)
+                if spec.lane == "gpu" and not overdue and not self._gpu_ready(for_event=source == "event"):
                     # Dispatch can precede a long wait for the lane. The user
                     # may return meanwhile; this job has not started or failed.
                     with self._lock:
@@ -555,8 +571,15 @@ class MaintenanceRuntime:
                             attempt=attempt, **({"cycles": call_kwargs["cycles"]}
                                                 if spec.pass_cycles else {}))
                 t0 = time.monotonic()
+                if overdue:
+                    self._overdue_running += 1
+                    logger.info("maintenance_job_waited_too_long", job=name)
                 try:
-                    await asyncio.to_thread(self._call, spec, call_kwargs)
+                    try:
+                        await asyncio.to_thread(self._call, spec, call_kwargs)
+                    finally:
+                        if overdue:
+                            self._overdue_running -= 1
                 except JobYielded as stood_down:
                     # G4(a): NOT a failure. The job stood down for a returning
                     # user, so it goes back on the queue with its attempt count
@@ -588,9 +611,11 @@ class MaintenanceRuntime:
                                             attempt + 1))
                             self._queued_keys.add(key)
                     else:
+                        self._waiting_since.pop(key, None)
                         logger.error("maintenance_job_failed", job=name,
                                      attempts=attempt + 1, error=str(exc))
                 else:
+                    self._waiting_since.pop(key, None)
                     await asyncio.to_thread(self._ledger_finish, name, "ok", None)
                     logger.info("maintenance_job_finished", job=name,
                                 seconds=round(time.monotonic() - t0, 2))
