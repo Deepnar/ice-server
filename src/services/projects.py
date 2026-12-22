@@ -241,11 +241,15 @@ def task_list(db: Session, ref, status: Optional[str] = None) -> list[dict]:
     ]
 
 
-def task_set_status(db: Session, task_id: str, status: str) -> dict:
+def task_set_status(db: Session, task_id: str, status: str, ref=None) -> dict:
+    """*ref*, when given, is the project the task must belong to."""
     if status not in ("pending", "active", "done", "dropped"):
         raise ValidationError(f"unknown task status: {status}")
-    task = db.query(ProjectTask).filter_by(id=uuid.UUID(str(task_id))).first()
-    if task is None:
+    try:
+        task = db.query(ProjectTask).filter_by(id=uuid.UUID(str(task_id))).first()
+    except ValueError as exc:
+        raise ValidationError("not a task id") from exc
+    if task is None or (ref is not None and task.project_id != resolve_project(db, ref).id):
         raise NotFoundError(f"Task not found: {task_id}")
     task.status = status
     task.updated_at = datetime.now(timezone.utc)

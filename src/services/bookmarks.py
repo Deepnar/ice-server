@@ -80,19 +80,13 @@ def latest_turn(db: Session, conversation_id: str) -> dict:
     return {"turn_id": str(turn.id)}
 
 
-def remember_note(db: Session, text: str, embedder=None) -> dict:
-    """ice_remember's bookmark branch (spec rev 6): store *text* as a
-    bookmarked, decay-immune, lossless note in the dedicated MCP-notes
-    conversation and enqueue codex extraction — the same promotion
-    bookmark_turn performs on chat turns."""
+def store_note(db: Session, text: str, embedding=None) -> EpisodicMemory:
+    """*text*, told to ICE by the person outside any chat: a bookmarked, decay-immune, lossless exchange in the
+    dedicated notes conversation. The caller commits."""
     conv = db.query(Conversation).filter_by(id=NOTES_CONVERSATION_ID).first()
     if not conv:
         db.add(Conversation(id=NOTES_CONVERSATION_ID, memory_scope_type="auto"))
         db.flush()
-    embedding = None
-    if embedder is not None:
-        vec = embedder.encode(text, convert_to_tensor=False)
-        embedding = vec.tolist() if hasattr(vec, "tolist") else list(vec)
     now = datetime.now(timezone.utc)
     turn = EpisodicMemory(
         conversation_id=NOTES_CONVERSATION_ID,
@@ -114,6 +108,17 @@ def remember_note(db: Session, text: str, embedder=None) -> dict:
     )
     db.add(turn)
     db.flush()
+    return turn
+
+
+def remember_note(db: Session, text: str, embedder=None) -> dict:
+    """ice_remember's bookmark branch (spec rev 6): keep *text* as a note and enqueue codex extraction — the same
+    promotion bookmark_turn performs on chat turns."""
+    embedding = None
+    if embedder is not None:
+        vec = embedder.encode(text, convert_to_tensor=False)
+        embedding = vec.tolist() if hasattr(vec, "tolist") else list(vec)
+    turn = store_note(db, text, embedding)
     out = {"id": str(turn.id), "conversation_id": str(NOTES_CONVERSATION_ID),
            "stored": True, "bookmarked": True}   # capture before commit
     batch_id = str(turn.batch_id)
