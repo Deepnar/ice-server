@@ -910,7 +910,7 @@ class HybridRetrievalOrchestrator:
         query = text(f"""
             SELECT id, raw_text, summary_text, summary_coverage, representation_verification, source_spans, abstract_text, lossless_flag, inject_raw, is_document, conversation_id, is_bookmarked, timestamp, ts_provenance,
                    ts_rank(
-                       to_tsvector('english', coalesce(raw_text, '') || ' ' || coalesce(summary_text, '')),
+                       search_words,
                        query
                    ) as score
             FROM episodic_memory,
@@ -919,7 +919,7 @@ class HybridRetrievalOrchestrator:
                      FROM unnest(tsvector_to_array(
                          to_tsvector('english', :prompt_text))) AS terms(lexeme)
                  ) AS q
-            WHERE to_tsvector('english', coalesce(raw_text, '') || ' ' || coalesce(summary_text, '')) @@ query
+            WHERE search_words @@ query
               {topic_filter}
               {conv_filter}
               {excl_filter}
@@ -928,7 +928,7 @@ class HybridRetrievalOrchestrator:
               {time_filter}
               AND decay_score > :min_decay
               {archived_filter}
-            ORDER BY score DESC
+            ORDER BY score DESC, id
             LIMIT :cand_limit
         """)
         params = {
@@ -952,11 +952,11 @@ class HybridRetrievalOrchestrator:
                 query2 = text(f"""
                     SELECT id, raw_text, summary_text, summary_coverage, representation_verification, source_spans, abstract_text, lossless_flag, inject_raw, is_document, conversation_id, is_bookmarked, timestamp, ts_provenance,
                            ts_rank(
-                               to_tsvector('english', coalesce(raw_text, '') || ' ' || coalesce(summary_text, '')),
+                               search_words,
                                plainto_tsquery('english', :prompt_text)
                            ) as score
                     FROM episodic_memory
-                    WHERE to_tsvector('english', coalesce(raw_text, '') || ' ' || coalesce(summary_text, ''))
+                    WHERE search_words
                           @@ plainto_tsquery('english', :prompt_text)
                       {conv_filter}
                       {excl_filter}
@@ -965,7 +965,7 @@ class HybridRetrievalOrchestrator:
                       {time_filter}
                       AND decay_score > :min_decay
                       {archived_filter}
-                    ORDER BY score DESC
+                    ORDER BY score DESC, id
                     LIMIT :cand_limit
                 """)
                 p = {"cand_limit": settings.retrieval_bm25_candidate_limit,
@@ -1448,8 +1448,8 @@ class HybridRetrievalOrchestrator:
         base = f"FROM codex_facts f WHERE {validity} AND f.id IN (SELECT fact_id FROM ({visible}) v)"
         try:
             channels = [list(self.db.execute(text(f"""SELECT f.id {base}
-                AND to_tsvector('english', f.text) @@ plainto_tsquery('english', :prompt)
-                ORDER BY ts_rank(to_tsvector('english', f.text), plainto_tsquery('english', :prompt)) DESC, f.id
+                AND f.search_words @@ plainto_tsquery('english', :prompt)
+                ORDER BY ts_rank(f.search_words, plainto_tsquery('english', :prompt)) DESC, f.id
                 LIMIT :limit"""), params).scalars())]
             if prompt_embedding is not None:
                 semantic = text(f"""SELECT f.id {base} AND f.embedding IS NOT NULL

@@ -7,6 +7,7 @@ from sqlalchemy import (
     BigInteger,
     Boolean,
     Column,
+    Computed,
     Date,
     DateTime,
     Float,
@@ -16,13 +17,33 @@ from sqlalchemy import (
     Text,
     event,
 )
-from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import declarative_base, relationship
+from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
+from sqlalchemy.orm import declarative_base, deferred, relationship
 
 Base = declarative_base()
 
 def utcnow():
     return datetime.now(timezone.utc)
+
+
+# The words of a row, kept by the database for the search by words. PostgreSQL refuses a word list over 1 MB; that may
+# not stop an exchange from being saved, so for such a text the list covers its first 200,000 characters.
+WORDS_FUNCTION = """
+CREATE OR REPLACE FUNCTION ice_words(body text) RETURNS tsvector LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $$
+BEGIN
+    RETURN to_tsvector('pg_catalog.english', body);
+EXCEPTION WHEN program_limit_exceeded THEN
+    RETURN to_tsvector('pg_catalog.english', left(body, 200000));
+END $$"""
+
+
+@event.listens_for(Base.metadata, "before_create")
+def _words_function(target, connection, **_):
+    connection.exec_driver_sql(WORDS_FUNCTION)
+
+
+def _words(source: str):
+    return deferred(Column(TSVECTOR, Computed(f"ice_words({source})", persisted=True)))
 
 
 class Conversation(Base):
@@ -120,6 +141,7 @@ class EpisodicMemory(Base):
     # budget degradation (never *preferred* by the read-time chooser).
     abstract_text = Column(Text, nullable=True)
     embedding = Column(Vector(1024), nullable=True)
+    search_words = _words("coalesce(raw_text, '') || ' ' || coalesce(summary_text, '')")
     decay_score = Column(Float, default=1.0)
     access_count = Column(Integer, default=0)
     is_archived = Column(Boolean, default=False)
@@ -308,6 +330,7 @@ class CodexFact(Base):
     object = Column(Text, nullable=False, default="")
     negated = Column(Boolean, nullable=False, default=False)
     embedding = Column(Vector(1024), nullable=True)
+    search_words = _words("text")
     confidence = Column(Float, nullable=True)   # NLI entailment of the first supporting source
     support_count = Column(Integer, nullable=False, default=1)
     usage = Column(Float, nullable=False, default=0.0)  # decayed prompt exposures (D7)
@@ -819,3 +842,7 @@ class ImportConversation(Base):
 def _mirror_unlearned_at(target, value, oldvalue, initiator):
     if value is not None and getattr(target, "unlearned_at", None) is None:
         target.unlearned_at = value
+
+
+for _table in (EpisodicMemory.__table__, CodexFact.__table__):
+    Index(f"ix_{_table.name}_search_words", _table.c.search_words, postgresql_using="gin")
