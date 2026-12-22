@@ -1,0 +1,41 @@
+# ICE and its database. `ice` (the command) runs this; the settings are in the .env file beside it, written by the installer.
+name: ${ICE_PROJECT:-ice-server}
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ice
+      POSTGRES_PASSWORD: ${ICE_DB_PASSWORD:?run install.sh first}
+      POSTGRES_DB: ice
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U ice -d ice]
+      interval: 3s
+      retries: 40
+    # no ports: only ICE can reach the memories
+
+  ice:
+    build: .
+    image: ice-server:local
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    ports: ["127.0.0.1:${ICE_PORT:-8000}:8000"]        # this computer only
+    gpus: all
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://ice:${ICE_DB_PASSWORD}@db:5432/ice
+      OLLAMA_BASE_URL: ${ICE_OLLAMA:-http://host.docker.internal:11434}
+      DEFAULT_FALLBACK_MODEL: ${ICE_MODEL:?run install.sh first}
+      BACKGROUND_MODEL_NAME: ${ICE_BACKGROUND_MODEL:-gemma4:e4b}
+      ICE_DATA: /data
+    volumes:
+      - data:/data
+      - ${ICE_MODELS:-models}:/home/ice/.cache/huggingface
+
+volumes:
+  db:
+  data:
+  models:

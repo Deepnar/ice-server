@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# The ice command: start, stop, look after and move this computer's ICE.
+set -euo pipefail
+HOME_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+cd "$HOME_DIR"
+[ -f .env ] || { echo "ICE is not set up here yet. Run: $HOME_DIR/install.sh" >&2; exit 1; }
+value() { sed -n "s/^$1=//p" .env | tail -1; }
+PORT="$(value ICE_PORT)"; URL="http://localhost:${PORT:-8000}"
+compose() { docker compose "$@"; }
+
+ready() {  # wait until ICE answers; say what it is doing meanwhile
+  local last="" line
+  for _ in $(seq 1 1800); do
+    curl -fsS -m 3 "$URL/health" >/dev/null 2>&1 && return 0
+    [ "$(compose ps -a --format '{{.State}}' ice 2>/dev/null)" = "exited" ] && break
+    line="$(compose logs --no-log-prefix --tail 40 ice 2>/dev/null | grep -E '^ICE: |downloading$' | tail -1 || true)"
+    [ -n "$line" ] && [ "$line" != "$last" ] && echo "  $line" && last="$line"
+    sleep 2
+  done
+  echo "ICE did not start. Its last lines:" >&2; compose logs --tail 15 ice >&2; return 1
+}
+
+doctor() {
+  local reply
+  reply="$(curl -fsS -m 60 "$URL/doctor")" || { echo "ICE does not answer at $URL. Try: ice start"; return 1; }
+  printf '%s' "$reply" | compose exec -T ice python -c '
+import json, sys
+d = json.load(sys.stdin)
+for r in d["checks"]:
+    print(("  ok       " if r["ok"] else "  MISSING  ") + r["name"] + ": " + r["found"] + ("" if r["ok"] else "\n           do: " + r["do"]))
+sys.exit(not d["ok"])'
+}
+
+backup() {
+  local at file; at="$(date +%Y-%m-%d_%H%M%S)"; file="${1:-$HOME_DIR/backups/ice_$at.dump}"
+  mkdir -p "$(dirname "$file")"
+  ( umask 077; compose exec -T db pg_dump -U ice -d ice -Fc > "$file.part" )
+  compose exec -T db pg_restore --list < "$file.part" >/dev/null || { rm -f "$file.part"; echo "The backup could not be read back; nothing was kept." >&2; return 1; }
+  mv "$file.part" "$file"; echo "Saved: $file ($(du -h "$file" | cut -f1))"
+}
+
+restore() {
+  local file="${1:-}" answer
+  [ -f "$file" ] || { echo "Which backup? ice restore FILE" >&2; return 1; }
+  compose exec -T db pg_restore --list < "$file" >/dev/null || { echo "$file is not an ICE backup." >&2; return 1; }
+  if [ "${2:-}" != "--yes" ]; then
+    read -r -p "This replaces every memory ICE has now with the ones in $file. Type yes to go on: " answer
+    [ "$answer" = "yes" ] || { echo "Nothing was changed."; return 1; }
+  fi
+  echo "First, a backup of what is there now:"; backup
+  compose stop ice
+  compose exec -T db psql -q -U ice -d postgres -c "DROP DATABASE IF EXISTS ice_before" -c "ALTER DATABASE ice RENAME TO ice_before" -c "CREATE DATABASE ice"
+  if compose exec -T db pg_restore -U ice -d ice --exit-on-error < "$file"; then
+    compose exec -T db psql -q -U ice -d postgres -c "DROP DATABASE ice_before"
+    compose up -d ice; ready; echo "Restored."
+  else
+    compose exec -T db psql -q -U ice -d postgres -c "DROP DATABASE ice" -c "ALTER DATABASE ice_before RENAME TO ice"
+    compose up -d ice; echo "The backup could not be restored; everything is as it was." >&2; return 1
+  fi
+}
+
+update() {
+  backup
+  if [ -d .git ]; then git pull --ff-only; fi
+  compose build ice; compose up -d; ready; doctor
+}
+
+case "${1:-help}" in
+  start) compose up -d; ready; echo "ICE is running: $URL" ;;
+  stop) compose stop; echo "ICE is stopped. Its memories stay." ;;
+  restart) compose restart ice; ready; echo "ICE is running: $URL" ;;
+  open) (xdg-open "$URL" || open "$URL") >/dev/null 2>&1 || echo "$URL" ;;
+  doctor) doctor ;;
+  logs) shift; compose logs --tail 200 -f "${1:-ice}" ;;
+  backup) shift; backup "$@" ;;
+  restore) shift; restore "$@" ;;
+  update) update ;;
+  *) cat <<'H'
+ice start      start ICE                ice stop       stop it; memories stay
+ice open       open the chat page       ice restart    start it again
+ice doctor     what is missing          ice logs       what it is doing (ice logs db: the database)
+ice backup     save every memory        ice restore F  bring a backup back
+ice update     back up, then get the newest version
+H
+  ;;
+esac
