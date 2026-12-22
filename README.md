@@ -16,6 +16,7 @@
 > To test ICE, or any other memory, see [LSREP](https://github.com/Deepnar/lsrep).
 
 **Being built.** The server works and is being tested; the chat app and the terminal app come next.
+Finding memories is still slow, about 20 seconds before an answer starts on a hot laptop; that is the work now.
 [The design](https://github.com/Deepnar/ice-research/blob/main/docs/specs/R3_server_design.md).
 
 ICE sits between you and any model that runs in [Ollama](https://ollama.com). It keeps every exchange, writes down the facts in it with their
