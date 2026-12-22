@@ -142,3 +142,15 @@ experiments/paper3/anon/
 experiments/paper_single/anon/
 experiments/paper/anon/
 experiments/paper_single/arxiv/
+
+# what the server ships with: its classifier and the labels it uses
+!models/
+models/*
+!models/model_registry.json
+!models/classifier/
+models/classifier/*
+!models/classifier/ice_classifier_v4_schema2.pt
+!data/labeled/
+data/labeled/*
+!data/labeled/label_schema.json
+!data/labeled/label_schema_v1.json

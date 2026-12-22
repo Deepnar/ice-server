@@ -1,0 +1,80 @@
+{
+  "schema_version": 2,
+  "template_version": 2,
+  "input_dim": 1024,
+  "description": "ICE prompt-classifier label schema v2 (B1). Three heads, all-sigmoid. Head widths and offsets are read from THIS file by src/classifier/schema.py — no magic numbers anywhere in src/ or scripts/. The per-label `definition` strings are the single source of truth for BOTH training and the LLM labeling rubric (scripts/classifier/pipeline/label.py renders them), so a label can never mean one thing to the labeler and another to the model.",
+  "changes_from_v1": [
+    "intent_labels 11 -> 12: appended Code_Change at the END so indices 0..10 stay identical to v1 (makes the D5 shared-subset gate and warm-starting trivial). Codebase_Query was appended too and then DROPPED before training run 2 — see dropped_labels.",
+    "context_reliance: 3-way softmax (Zero_Shot | Long_Term_Memory | Real_Time_Search) -> 4 INDEPENDENT sigmoids (Needs_Memory, Temporal_Recall, Needs_Live_Info, High_Complexity). The single-label 3-way was the defect: a prompt can need memory AND live info at once.",
+    "Zero_Shot stops being a label. It is the DERIVED state 'all reliance sigmoids low' (see derived.context_reliance_v1).",
+    "input_dim 384 (slice384 MRL prefix) -> 1024 (native Qwen3 embedding, C17)."
+  ],
+  "heads": [
+    {
+      "name": "topic",
+      "activation": "sigmoid",
+      "decision": "multi_label",
+      "labels": [
+        {"name": "Software_&_Tech", "definition": "Programming, software, hardware, IT, systems, tooling, AI/ML engineering."},
+        {"name": "STEM_&_Academics", "definition": "Math, physics, chemistry, biology, engineering theory, academic study and coursework."},
+        {"name": "Business_&_Finance", "definition": "Work, careers, money, markets, startups, marketing, legal/commercial matters."},
+        {"name": "Creative_&_Media", "definition": "Fiction, art, music, video, games, design, worldbuilding, roleplay."},
+        {"name": "Admin_&_Productivity", "definition": "Scheduling, planning, email/documents, organisation, personal logistics."},
+        {"name": "Lifestyle_&_Health", "definition": "Fitness, food, medical, travel, hobbies, home, personal habits."},
+        {"name": "Social_&_Relationships", "definition": "Friends, family, dating, workplace relationships, social situations."},
+        {"name": "World_&_Current_Events", "definition": "News, politics, history, geography, culture, society."},
+        {"name": "Meta_AI", "definition": "About the assistant/system itself: its memory, capabilities, settings, prior answers."},
+        {"name": "Null_Noise", "definition": "Empty, garbled, test strings, pure filler with no discernible subject."},
+        {"name": "General_Reference_&_Trivia", "definition": "Definitions, general knowledge, quick facts that fit no other topic."}
+      ]
+    },
+    {
+      "name": "intent",
+      "activation": "sigmoid",
+      "decision": "multi_label",
+      "labels": [
+        {"name": "Factual_Retrieval", "definition": "Wants a fact, definition, or direct answer."},
+        {"name": "Troubleshooting", "definition": "Something is broken or erroring and the user wants it diagnosed/fixed. The error-diagnosis intent whether or not it is code."},
+        {"name": "Generation", "definition": "Wants new content produced: text, code, images, plans, drafts."},
+        {"name": "Ideation", "definition": "Wants options, brainstorming, possibilities, names, angles."},
+        {"name": "Analysis_&_Summarization", "definition": "Wants existing material examined, compared, condensed, or explained."},
+        {"name": "Strategic_Planning", "definition": "Wants a multi-step plan, roadmap, or approach toward a goal."},
+        {"name": "Decision_Making", "definition": "Wants help choosing between specific alternatives."},
+        {"name": "Emotional_Processing", "definition": "Venting, seeking support, working through feelings."},
+        {"name": "Utility_Formatting", "definition": "Mechanical transformation: translate, reformat, convert, extract, rename."},
+        {"name": "Casual_Banter", "definition": "Chit-chat, jokes, greetings, no task."},
+        {"name": "Open_Exploration", "definition": "Open-ended curiosity with no fixed target; thinking out loud."},
+        {"name": "Code_Change", "definition": "NEW in v2. Wants code modified or written into an existing project: implement, fix, refactor, migrate, add a feature. Distinguished from Generation (which is standalone content) by acting ON a codebase, and from Troubleshooting (which starts from an observed failure)."}
+      ]
+    },
+    {
+      "name": "context_reliance",
+      "activation": "sigmoid",
+      "decision": "independent",
+      "note": "FOUR INDEPENDENT yes/no signals, not a choice between them. Any combination is legal (a prompt can need memory AND live info AND be complex). All-low is the derived Zero_Shot state.",
+      "labels": [
+        {"name": "Needs_Memory", "definition": "Answering well requires something from OUTSIDE this prompt and the recent visible window: an earlier conversation, a stored preference, a past decision, a project fact. Was Long_Term_Memory in v1. Anaphora with no in-prompt referent ('the approach we picked', 'that bug from before') is the clearest positive."},
+        {"name": "Temporal_Recall", "definition": "A memory query with a TIME dimension: as-of a point ('what did I think about X in March'), over a range ('what changed since the rewrite'), or about evolution ('how did my view on X shift'). Almost always co-occurs with Needs_Memory. The label GATES and boosts retrieval; it NEVER sets the time window itself — only the deterministic detector (src/retrieval/timescope.py) parses dates."},
+        {"name": "Needs_Live_Info", "definition": "Answering well requires information newer than the model's training data or inherently live: current prices/news/weather/scores, 'latest version of', 'is X still'. Was Real_Time_Search in v1 — now ORTHOGONAL, which is the whole point of B1: a prompt can need live info AND memory."},
+        {"name": "High_Complexity", "definition": "The prompt would be answered materially better by the strongest available model: multi-step reasoning, cross-domain synthesis, long constrained generation, subtle trade-off analysis. The routing/cloud-toggle signal (F11/B3 consume it). NOT a difficulty score of the topic — a judgement about whether model strength changes the answer quality."}
+      ]
+    }
+  ],
+  "dropped_labels": {
+    "Codebase_Query": {
+      "dropped": "2026-07-27, B1 training run 2",
+      "was": "intent, index 11 (Code_Change moved 12 -> 11)",
+      "definition_if_readded": "Navigation/comprehension of an existing codebase: 'where is X', 'how does Y work in this repo', 'what calls Z'. Read-only understanding of code that already exists — NOT writing new code, NOT diagnosing an error.",
+      "why": "It cleared §4's COUNT floor but failed its LEARNABILITY bar. 219 training positives (above the <150 drop rule), yet test F1 0.10 at fitted per-label thresholds (precision 0.16, recall 0.08) — the head effectively never fires. Lowering the pos-weight cap from 20 to 3 did not rescue it (F1 0.07 -> 0.10). The cause is separability, not scarcity: in the training data Codebase_Query co-occurs with Troubleshooting 29%, Factual_Retrieval 28%, Analysis_&_Summarization 20%, Generation 19%, and the labelers agreed on intent only 64-66% overall. A read-only-vs-write distinction that subtle, at ~0.9% prevalence, under labels that noisy, is not learnable — so the head was shipping a coin flip that D9 would have wired to a 1.3x codex retrieval boost.",
+      "readd_when": "ICE-as-MCP (E7) produces real repo-navigation traffic. The organic corpus could not contain this class: it is website-chat data where the assistant had no repo access, so 'where is X in my project' was a pointless thing to ask. Pile B's hand-authored rows raised the count but could not supply the phrasing variety only real usage produces.",
+      "readd_cost": "A schema edit plus a retrain. The label lives in the data — corpus rows keep their Codebase_Query annotations, and src/classifier/dataset.py ignores tags absent from the schema — so re-adding the entry here and retraining restores it with no relabeling."
+    }
+  },
+  "derived": {
+    "context_reliance_v1": {
+      "labels": ["Zero_Shot", "Long_Term_Memory", "Real_Time_Search"],
+      "note": "Backward-compatible 3-way string for every pre-B1 consumer (ClassificationResult.context_reliance). A derivation, NOT a parallel model path.",
+      "rule": "zero = 1 - max(p_mem, p_live); argmax over {Zero_Shot: zero, Long_Term_Memory: p_mem, Real_Time_Search: p_live}. p_ltm = p_mem; ctx_confidence = top1 - top2 of that derived 3-way."
+    }
+  }
+}

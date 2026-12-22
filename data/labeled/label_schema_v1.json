@@ -1,0 +1,33 @@
+{
+  "topic_labels": [
+    "Software_&_Tech",
+    "STEM_&_Academics",
+    "Business_&_Finance",
+    "Creative_&_Media",
+    "Admin_&_Productivity",
+    "Lifestyle_&_Health",
+    "Social_&_Relationships",
+    "World_&_Current_Events",
+    "Meta_AI",
+    "Null_Noise",
+    "General_Reference_&_Trivia"
+  ],
+  "intent_labels": [
+    "Factual_Retrieval",
+    "Troubleshooting",
+    "Generation",
+    "Ideation",
+    "Analysis_&_Summarization",
+    "Strategic_Planning",
+    "Decision_Making",
+    "Emotional_Processing",
+    "Utility_Formatting",
+    "Casual_Banter",
+    "Open_Exploration"
+  ],
+  "context_reliance_labels": [
+    "Zero_Shot",
+    "Long_Term_Memory",
+    "Real_Time_Search"
+  ]
+}
