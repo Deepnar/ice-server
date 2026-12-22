@@ -10,13 +10,10 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import inspect
 from sqlalchemy.engine import make_url
 
 from src.api.config import settings
-from src.api.db import SessionLocal, engine
+from src.api.db import SessionLocal
 from src.api.prompt_assembler import get_recent_turns
 from src.memory.models import ColdStorage, Conversation, EpisodicMemory
 from src.memory.source import chat_provenance, source_units
@@ -26,19 +23,6 @@ from src.workers.decay import apply_decay
 assert (os.environ.get("ICE_TEST_DATABASE", "").startswith("ice_test_")
         and make_url(settings.database_url).database == os.environ["ICE_TEST_DATABASE"]), \
     "Run via tests/support/disposable_database.py; this suite calls global workers."
-
-
-def test_migration_roundtrip():
-    # The disposable runner created the current ORM schema. Downgrade only the
-    # new additive revision, then apply it again; do not run old data backfills.
-    config = Config("alembic.ini")
-    config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
-    command.stamp(config, "c8f0d21a6e39")
-    command.downgrade(config, "a1c4e7b90d22")
-    assert "source_spans" not in {c["name"] for c in inspect(engine).get_columns("episodic_memory")}
-    command.upgrade(config, "c8f0d21a6e39")
-    assert {"source_spans", "ts_provenance"} <= {
-        c["name"] for c in inspect(engine).get_columns("cold_storage")}
 
 
 def test_all_ingestion_writers_record_roles(monkeypatch):

@@ -84,14 +84,3 @@ def test_cluster_membership_roundtrip(monkeypatch):
             db.query(Conversation).filter_by(id=cid).delete(); db.commit()
 
 
-def test_cluster_migration_roundtrip():
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import inspect
-    from src.api.db import engine
-    cfg = Config('alembic.ini')
-    cfg.set_main_option('sqlalchemy.url', settings.database_url.replace('%', '%%'))
-    command.stamp(cfg, 'd9071335e4a6')
-    command.downgrade(cfg, 'c8f60224d395')
-    assert 'cluster_ids' not in {c['name'] for c in inspect(engine).get_columns('cold_storage')}
-    command.upgrade(cfg, 'd9071335e4a6')

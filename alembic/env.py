@@ -10,6 +10,13 @@ from alembic import context
 # access to the values within the .ini file in use.
 config = context.config
 
+# The database ICE itself is configured for (settings, .env, DATABASE_URL), never a second address kept in alembic.ini:
+# a migration run against the wrong database changes someone's memory. A caller may still set its own URL.
+from src.api.config import settings  # noqa: E402
+
+if config.get_main_option("sqlalchemy.url", "") in ("", "from-settings"):
+    config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+
 # Interpret the config file for Python logging.
 # This line sets up loggers basically.
 if config.config_file_name is not None:

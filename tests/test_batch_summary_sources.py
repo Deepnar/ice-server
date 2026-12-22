@@ -23,51 +23,6 @@ assert make_url(settings.database_url).database == os.environ['ICE_TEST_DATABASE
 VEC = [1.] + [0.] * 1023
 
 
-def test_batch_note_migration_roundtrip():
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import inspect
-    from src.api.db import engine
-    cfg = Config('alembic.ini')
-    cfg.set_main_option('sqlalchemy.url', settings.database_url.replace('%', '%%'))
-    command.stamp(cfg, '80f1ac593d72')
-    command.downgrade(cfg, '7e4c9d2a0b65')
-    assert 'batch_notes' not in inspect(engine).get_table_names()
-    command.upgrade(cfg, '80f1ac593d72')
-    assert 'idx_batch_notes_embedding' in {
-        index['name'] for index in inspect(engine).get_indexes('batch_notes')}
-
-
-def test_batch_manifest_migration_roundtrip():
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import inspect
-    from src.api.db import engine
-    cfg = Config('alembic.ini')
-    cfg.set_main_option('sqlalchemy.url', settings.database_url.replace('%', '%%'))
-    command.stamp(cfg, 'b7e5f013c284')
-    command.downgrade(cfg, 'a6d4e902b173')
-    assert 'source_manifest' not in {c['name'] for c in inspect(engine).get_columns('batch_summaries')}
-    command.upgrade(cfg, 'b7e5f013c284')
-    assert 'source_manifest' in {c['name'] for c in inspect(engine).get_columns('batch_summaries')}
-
-
-def test_cold_batch_eligibility_migration_roundtrip():
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import inspect
-    from src.api.db import engine
-    cfg = Config('alembic.ini')
-    cfg.set_main_option('sqlalchemy.url', settings.database_url.replace('%', '%%'))
-    command.stamp(cfg, 'c742a88eeb19')
-    command.downgrade(cfg, '77b3d428e591')
-    assert not {'is_document', 'decay_score'} & {
-        col['name'] for col in inspect(engine).get_columns('cold_storage')}
-    command.upgrade(cfg, 'c742a88eeb19')
-    assert {'is_document', 'decay_score'} <= {
-        col['name'] for col in inspect(engine).get_columns('cold_storage')}
-
-
 @pytest.fixture
 def batch_context(monkeypatch):
     cid = uuid.uuid4()

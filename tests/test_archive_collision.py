@@ -51,19 +51,6 @@ def test_archive_collision_preserves_current_evidence():
             db.query(Conversation).filter_by(id=cid).delete(); db.commit()
 
 
-def test_cold_metadata_migration_roundtrip():
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import inspect
-    from src.api.db import engine
-    cfg = Config('alembic.ini')
-    cfg.set_main_option('sqlalchemy.url', settings.database_url.replace('%', '%%'))
-    command.stamp(cfg, 'c8f60224d395')
-    command.downgrade(cfg, 'b7e5f013c284')
-    assert 'representation_verification' not in {c['name'] for c in inspect(engine).get_columns('cold_storage')}
-    command.upgrade(cfg, 'c8f60224d395')
-
-
 def test_archive_read_restore_preserves_verification_and_identity(monkeypatch):
     from types import SimpleNamespace as NS
     from src.memory.representation import verify_representations

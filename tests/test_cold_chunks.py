@@ -82,14 +82,3 @@ def test_late_excerpt_archive_pack_restore(monkeypatch, vector, collision):
             db.query(Conversation).filter_by(id=cid).delete(); db.commit()
 
 
-def test_cold_chunk_migration_roundtrip():
-    from alembic import command
-    from alembic.config import Config
-    from sqlalchemy import inspect
-    from src.api.db import engine
-    cfg = Config('alembic.ini')
-    cfg.set_main_option('sqlalchemy.url', settings.database_url.replace('%', '%%'))
-    command.stamp(cfg, 'ea182446f5b7')
-    command.downgrade(cfg, 'd9071335e4a6')
-    assert 'cold_chunks' not in inspect(engine).get_table_names()
-    command.upgrade(cfg, 'ea182446f5b7')

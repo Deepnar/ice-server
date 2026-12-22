@@ -18,7 +18,6 @@ data/simulation/
 models/
 *.ckpt
 *.pt
-.python-version
 docker/.env
 docs/chunks
 docs/FULL_CONTEXT.md
@@ -150,7 +149,12 @@ models/*
 !models/classifier/
 models/classifier/*
 !models/classifier/ice_classifier_v4_schema2.pt
+!models/ner/
+!models/ner/ner_model.pt
 !data/labeled/
 data/labeled/*
 !data/labeled/label_schema.json
 !data/labeled/label_schema_v1.json
+
+# the database, in one step
+!alembic/baseline.sql

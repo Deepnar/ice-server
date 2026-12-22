@@ -4,13 +4,10 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import inspect
 from sqlalchemy.engine import make_url
 
 from src.api.config import settings
-from src.api.db import SessionLocal, engine
+from src.api.db import SessionLocal
 from src.api.prompt_assembler import get_recent_turns
 from src.memory.models import Conversation, EpisodicMemory
 from src.memory.representation import verify_representations
@@ -21,15 +18,6 @@ from src.services.retrieval_svc import recent_turns
 
 assert (os.environ.get('ICE_TEST_DATABASE','').startswith('ice_test_') and
         make_url(settings.database_url).database==os.environ['ICE_TEST_DATABASE'])
-
-
-def test_migration_roundtrip():
-    cfg=Config('alembic.ini')
-    cfg.set_main_option('sqlalchemy.url',settings.database_url.replace('%','%%'))
-    command.stamp(cfg,'f3c8d5e02b19')
-    command.downgrade(cfg,'e2b7c4d91a08')
-    assert 'representation_verification' not in {c['name'] for c in inspect(engine).get_columns('episodic_memory')}
-    command.upgrade(cfg,'f3c8d5e02b19')
 
 
 @pytest.mark.parametrize('supported',[True,False])
