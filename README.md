@@ -16,7 +16,7 @@
 > To test ICE, or any other memory, see [LSREP](https://github.com/Deepnar/lsrep).
 
 **Being built.** The server works and is being tested; the chat app and the terminal app come next.
-Finding memories is still slow, about 20 seconds before an answer starts on a hot laptop; that is the work now.
+Finding memories takes about 7 seconds before an answer starts on an RTX 5090 laptop (12 before 22 December 2026); making it faster is the work now.
 [The design](https://github.com/Deepnar/ice-research/blob/main/docs/specs/R3_server_design.md).
 
 ICE sits between you and any model that runs in [Ollama](https://ollama.com). It keeps every exchange, writes down the facts in it with their
@@ -91,7 +91,7 @@ ICE answers only to this computer. There is no sign-in yet, so do not open its p
 
 ```bash
 uv sync --group dev
-uv run python tests/support/disposable_database.py -m pytest tests/smoke -q    # needs PostgreSQL with pgvector
+uv run scripts/test_all.sh    # every test, about a minute; needs PostgreSQL with pgvector
 ```
 
 [Apache License 2.0](LICENSE). The history before 22 December 2026 comes from [ice-research](https://github.com/Deepnar/ice-research).
