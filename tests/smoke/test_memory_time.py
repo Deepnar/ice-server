@@ -71,3 +71,17 @@ def test_system_anchor_supplies_clock_time():
     assert "Current date and time (UTC):" in messages[0]["content"]
     assert datetime.now(timezone.utc).strftime("%Y-%m-%dT") in messages[0]["content"]
     assert messages[-1]["content"] == "hello"
+
+
+def test_only_the_time_differs_between_two_reads_and_it_stands_after_the_memory(monkeypatch):
+    from types import SimpleNamespace
+    from src.api import prompt_assembler
+    read = []
+    for stamp in ("2026-01-01T00:00:00Z", "2026-01-01T00:00:41Z"):
+        monkeypatch.setattr(prompt_assembler, "format_time", lambda _now, stamp=stamp: stamp)
+        read.append(assemble_prompt([], [SimpleNamespace(text="a remembered turn")], "hello"))
+    first, second = read
+    assert first[0] == second[0] and "Current date" not in first[0]["content"]
+    memory = first[-3]["content"]
+    assert memory.endswith("a remembered turn\n\nCurrent date and time (UTC): 2026-01-01T00:00:00Z.")
+    assert memory.removesuffix("00Z.") == second[-3]["content"].removesuffix("41Z.")

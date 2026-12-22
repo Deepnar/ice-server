@@ -374,7 +374,6 @@ def assemble_prompt(
     system_msg = {
         "role": "system",
         "content": (
-            f"Current date and time (UTC): {now}. "
             "Memory timestamps distinguish source recording, import, learning and validity; "
             "they are not necessarily the dates of events described in the text. "
             "You have access to the user's conversation history below, shown as a "
@@ -498,7 +497,12 @@ def assemble_prompt(
             offset += item["message_count"]
         block_artifacts["recent_turns"] = dict(items=recent_receipts)
 
-    if fragments_block:
+    # The time changes with every request, so it follows everything that may stay the same: a model
+    # server then reuses what it has read (same prompt again, qwen3.8:27b, 2026-12-22: 38-52 s to 1.1 s).
+    clock = f"Current date and time (UTC): {now}."
+    if not fragments_block:
+        system_msg["content"] += f"\n\n{clock}"
+    else:
         cluster_names = []
         if scope and scope.get("cluster_ids"):
             try:
@@ -514,7 +518,7 @@ def assemble_prompt(
         header = "=== RETRIEVED CONTEXT ==="
         if cluster_names:
             header += f" (clusters: {', '.join(cluster_names)})"
-        messages.append({"role": "user", "content": f"{header}\n{fragments_block}"})
+        messages.append({"role": "user", "content": f"{header}\n{fragments_block}\n\n{clock}"})
         messages.append({
             "role": "assistant",
             "content": "Understood — I have the background context. What would you like to know?",
