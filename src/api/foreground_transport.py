@@ -9,6 +9,7 @@ import httpx
 import structlog
 
 from src.api.config import settings
+from src.workers.bg_native_transport import fit_num_ctx
 
 logger = structlog.get_logger("ice.api.foreground_transport")
 
@@ -48,7 +49,8 @@ def build_generation_request(model: str, messages: list, prompt_tokens: int,
         if settings.ollama_num_ctx_mode == "fit":
             requested = (math.ceil(prompt_tokens * settings.token_count_safety_margin)
                          + settings.context_generation_reserve)
-            num_ctx = min(ceiling, requested)
+            # the background jobs' own sizes: Ollama loads a model again whenever the size it is asked for changes
+            num_ctx = fit_num_ctx(requested, ceiling)
         elif settings.ollama_num_ctx_mode == "max":
             requested = ceiling
             num_ctx = ceiling

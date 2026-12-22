@@ -130,6 +130,11 @@ def serving_window(model_name: str, registry_window):
     precedence.
     """
     probe = observed_context_window(model_name)
+    if settings.ollama_send_num_ctx and probe["gguf_max"]:
+        # ICE names the window in every request to Ollama, so what the runner holds NOW is only what the last request asked for: a short
+        # one (or a background job) would pass for the model's limit, and leave the next question no room for memory (measured
+        # 2026-12-22: 131,072 read back as 2,898, a budget of 37,931 tokens became 1,500 and nothing was recalled).
+        return min(probe["gguf_max"], settings.ollama_num_ctx_max)
     window = probe["runtime"] or registry_window
     if probe["gguf_max"]:
         window = min(window, probe["gguf_max"]) if window else probe["gguf_max"]

@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import math
 from types import SimpleNamespace
 
 import httpx
@@ -46,9 +45,10 @@ def test_native_request_sends_context_and_compat_does_not(monkeypatch):
     native = build_generation_request("small", messages, 1000, 8192,
                                       "http://local:11434", True)
     assert native.url == "http://local:11434/api/chat"
-    assert native.body["options"]["num_ctx"] == min(
-        8192, math.ceil(1000 * settings.token_count_safety_margin)
-        + settings.context_generation_reserve)
+    assert native.body["options"]["num_ctx"] == 8192                       # never more than the model holds
+    sizes = {build_generation_request("big", messages, n, 131_072, "http://local:11434", True).body["options"]["num_ctx"]
+             for n in (300, 5_000, 20_000)}
+    assert sizes == {settings.bg_num_ctx_floor}                            # one size, one load: the background jobs' own
     compat = build_generation_request("cloud", messages, 1000, 8192,
                                       "https://provider.example/v1", False)
     assert compat.url == "https://provider.example/v1/chat/completions"
@@ -130,3 +130,15 @@ def test_failed_or_empty_generation_never_enters_postflight(monkeypatch):
     asyncio.run(store_turn_async(**kwargs, raw_stream_segments=[[
         'data: {"choices":[{"delta":{"content":""}}]}\n\n']],
         generation_state={"complete": True}))
+
+
+def test_a_short_request_never_shrinks_the_next_ones_memory(monkeypatch):
+    """What the runner holds now is only what the last request asked for; read as the model's limit it left 1,500 of 37,931 tokens."""
+    from src.model_registry import runtime_probe
+    monkeypatch.setattr(runtime_probe, "observed_context_window", lambda name: dict(runtime=2_898, gguf_max=131_072, source="api/ps"))
+    assert runtime_probe.serving_window("m", None) == settings.ollama_num_ctx_max
+    monkeypatch.setattr(runtime_probe, "observed_context_window", lambda name: dict(runtime=2_048, gguf_max=2_048, source="api/ps"))
+    assert runtime_probe.serving_window("tiny", 8_192) == 2_048
+    monkeypatch.setattr(settings, "ollama_send_num_ctx", False)            # then the host decides, and its size is the limit
+    monkeypatch.setattr(runtime_probe, "observed_context_window", lambda name: dict(runtime=4_096, gguf_max=131_072, source="api/ps"))
+    assert runtime_probe.serving_window("m", None) == 4_096

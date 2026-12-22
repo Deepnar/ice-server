@@ -10,8 +10,11 @@ from src.paths import REPO_ROOT
 class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://ice:ice_local_dev@localhost:5432/ice_db"
     ollama_base_url: str = "http://localhost:11434"
+    # The names ICE answers to. A web page on another site can point its own name at this computer and read a server that
+    # answers to any name; one that is opened to other machines on purpose adds its name here (comma-separated, * = any).
+    allowed_hosts: str = "localhost,127.0.0.1,[::1],host.docker.internal,testserver"
     classifier_threshold: float = 0.3
-    confidence_fallback_threshold: float = 0.75
+    confidence_fallback_threshold: float = 0.5            # as evaluated in the paper (0.75 was the code's own default, never run there)
     # The LIVE checkpoint. Renamed 2026-07-27: this path held a file called
     # ice_classifier_v3_qwen_ft3.pt that had contained a schema-v2 model since
     # B1's promotion — a name asserting "v3, qwen, fine-tune 3" while holding a
@@ -134,6 +137,9 @@ class Settings(BaseSettings):
     # queued gpu-lane *event* jobs (post-flight backlog) start draining after
     # this much quiet. Both knobs re-measured at Z1 (ledger vs chat log).
     idle_burst_seconds: int = 120
+    # A shared server is never quiet. An exchange that has waited this long is processed even while people are chatting, and is
+    # not interrupted: without it, a busy day ends with no facts written.
+    background_longest_wait_seconds: int = 900
     # D6/H5: fine-tune never runs unattended. Enough curated labels + a
     # session end → run only if auto_finetune, else one pending review-queue
     # proposal. G9 collapsed fine_tune.MIN_ROWS_TO_PROMOTE into this — the
@@ -906,7 +912,8 @@ class Settings(BaseSettings):
     # the known serving ceiling. Opting out restores the host's Ollama default.
     ollama_send_num_ctx: bool = True
     ollama_num_ctx_mode: Literal["fit", "max"] = "fit"
-    ollama_num_ctx_max: int = 32_768
+    # Holds the largest memory budget (context_budget_max) with its question and answer: 32,768 did not. As in the paper's local runs.
+    ollama_num_ctx_max: int = 49_152
     foreground_read_timeout_seconds: float = 120.0
 
     # ── B2: principled memory-retrieval decision (log-odds combination) ──
