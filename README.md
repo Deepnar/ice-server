@@ -1,13 +1,9 @@
 <div align="center">
 
-<pre>
-██╗ ██████╗███████╗
-██║██╔════╝██╔════╝
-██║██║     █████╗  
-██║██║     ██╔══╝  
-██║╚██████╗███████╗
-╚═╝ ╚═════╝╚══════╝
-</pre>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/name-dark.svg">
+  <img src="assets/name-light.svg" width="260" alt="ICE">
+</picture>
 
 ### Infinite Context Engine
 
