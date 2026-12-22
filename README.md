@@ -1,12 +1,12 @@
 <div align="center">
 
 <pre>
-██╗ ██████╗███████╗
+██╗ ██████╗███████╗
 ██║██╔════╝██╔════╝
-██║██║     █████╗  
-██║██║     ██╔══╝  
+██║██║     █████╗  
+██║██║     ██╔══╝  
 ██║╚██████╗███████╗
-╚═╝ ╚═════╝╚══════╝
+╚═╝ ╚═════╝╚══════╝
 </pre>
 
 ### Infinite Context Engine
@@ -24,6 +24,40 @@
 
 ICE sits between you and any model that runs in [Ollama](https://ollama.com). It keeps every exchange, writes down the facts in it with their
 source, and brings back what matters when you ask, with its date. Everything stays on your computer.
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420, "nodeSpacing": 30, "rankSpacing": 32}}}%%
+flowchart TB
+    subgraph you["What you use"]
+        W["Web app (coming)"]
+        T["Terminal app (coming)"]
+        C["Coding tools, over MCP"]
+    end
+    subgraph pc["Your computer, started by one command"]
+        I["ICE: finds what matters, asks the model, remembers the answer"]
+        D[("Your memories: PostgreSQL + pgvector")]
+        O["Your model, in Ollama"]
+    end
+    W --> I
+    T --> I
+    C --> I
+    I <--> D
+    I <--> O
+```
+
+What happens to one message:
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420, "nodeSpacing": 30, "rankSpacing": 32}}}%%
+flowchart TB
+    M["Your message"] --> N(["Is memory needed?"])
+    N -- yes --> S["Searched by words, by meaning and in stored facts"]
+    S --> R["Best pieces picked, dated, fitted into the prompt"]
+    R --> A["The model answers"]
+    N -- no --> A
+    A --> K["Saved at once: the next message can already find it"]
+    K -. when things are quiet .-> F["Facts written with their source; what a new fact replaces is marked"]
+```
 
 ## Install
 
