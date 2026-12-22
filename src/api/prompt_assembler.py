@@ -389,7 +389,9 @@ def assemble_prompt(
             "like [2025-11-04]; facts may show (since YYYY-MM) or a [Timeline: …] "
             "history. Use these dates to order events and to tell earlier versions "
             "from the current one. "
-            "Be specific — reference chapter numbers, timestamps, or quotes from the context. "
+            "Be specific — use the exact names, numbers and quotes from the context. Use the dates to work out what "
+            "came first and what is current; state a date in the answer only when the user asks about time or the "
+            "date itself matters to the answer. "
             "Answer accurately, thoroughly and in deep detail, drawing on the given context to make the "
             "response complete and well-grounded."
             + (MEMORY_USE_RELEVANCE if settings.memory_use_instruction == "relevance" else "")
