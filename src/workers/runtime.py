@@ -77,6 +77,7 @@ JOBS: dict[str, JobSpec] = {
     # normal path is the direct call inside post_flight.
     "facts_extract":           JobSpec("src.workers.fact_extractor:extract_facts", "gpu"),
     "chunk_pending_documents": JobSpec("src.workers.document_chunker:run_pending_documents", "gpu", needs_db=True),
+    "write_pending_pieces":    JobSpec("src.memory.pieces:run_pending_pieces", "gpu", needs_db=True),
     "cluster_assignment":      JobSpec("src.workers.clustering:run_cluster_assignment", "gpu", needs_db=True),
     "cluster_merge":           JobSpec("src.workers.clustering:run_cluster_merge", "gpu", needs_db=True),
     "decay_episodic":          JobSpec("src.workers.decay:apply_decay", "cpu", pass_cycles=True),

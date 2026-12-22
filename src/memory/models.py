@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from pgvector.sqlalchemy import Vector
+from pgvector.sqlalchemy import HALFVEC, Vector
 from sqlalchemy import (
     ARRAY,
     BigInteger,
@@ -194,6 +194,18 @@ class EpisodicChunk(Base):
     chunk_index = Column(Integer, nullable=False)
     chunk_text = Column(Text, nullable=False)
     embedding = Column(Vector(1024), nullable=True)
+
+
+class EpisodicPiece(Base):
+    """Two or three sentences of an exchange, as a place in its own text, with a vector (src/memory/pieces.py).
+    Who may see a piece is decided by its exchange, and it goes when the exchange goes."""
+    __tablename__ = "episodic_pieces"
+
+    turn_id = Column(UUID(as_uuid=True), ForeignKey("episodic_memory.id", ondelete="CASCADE"), primary_key=True)
+    piece = Column(Integer, primary_key=True)
+    start = Column(Integer, nullable=False)
+    stop = Column(Integer, nullable=False)
+    embedding = Column(HALFVEC(1024), nullable=False)
 
 
 class EpisodicClusterLink(Base):

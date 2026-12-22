@@ -24,6 +24,7 @@ from src.memory.summary_support import (
 )
 from src.workers.bg_client_factory import bg_timeout, get_bg_client, get_bg_model_name, json_schema
 from src.workers.completion_text import complete_text
+from src.memory.pieces import write_pieces
 from src.workers.document_chunker import run_chunk_turn
 from src.workers.fact_extractor import extract_facts
 from src.workers.idempotency import job_key
@@ -344,6 +345,7 @@ def evaluate_turn(batch_id: str, prompt: str, response: str,
         # inherit visibility through the parent join, and the conversation
         # needs them for self-retrieval). run_chunk_turn is a no-op when
         # chunks already exist.
+        write_pieces(db, [turn])
         if turn.is_document or len((turn.raw_text or "").split()) > settings.turn_long_turn_chunk_words:
             run_chunk_turn(db, turn)
 

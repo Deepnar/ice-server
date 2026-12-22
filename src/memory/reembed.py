@@ -90,6 +90,11 @@ RULES: dict[str, TableRule] = {
     "episodic_chunks": TableRule(
         kind="text",
         select_sql="SELECT id, chunk_text AS src FROM episodic_chunks"),
+    "episodic_pieces": TableRule(
+        kind="text", id_col="(turn_id::text || ':' || piece::text)",
+        select_sql=("SELECT p.turn_id::text || ':' || p.piece::text AS id, "
+                    "substr(e.raw_text, p.start + 1, p.stop - p.start) AS src "
+                    "FROM episodic_pieces p JOIN episodic_memory e ON e.id = p.turn_id")),
     # C16: cold storage carries the episodic vector across at archive time, so
     # its source text is the same `User: …` shape and takes the same transform.
     # Registering it is not optional — G23's guard refuses to re-embed a store

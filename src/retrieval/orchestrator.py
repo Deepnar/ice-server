@@ -7,6 +7,7 @@ import json
 import math
 import re
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
@@ -111,6 +112,8 @@ class ContextFragment:
     # already in the prompt (D8). origin_fact_ids feed usage (D7).
     fact_source_row_ids: tuple = ()
     origin_fact_ids: tuple = ()
+    # What the reranker reads in place of `text`: the exchange's nearest pieces. `text` still goes to the model whole.
+    rerank_text: Optional[str] = None
 
 # G9 (2026-08-08): every tunable number in this module moved to settings, so
 # Z1 can sweep it without editing code. What remains here are label SETS —
@@ -181,6 +184,7 @@ class HybridRetrievalOrchestrator:
         # A4: entity resolution mode (ablation `fuzzy_match` flag maps here).
         self.use_fuzzy_match = True
         self._last_matched_entities = []         # per-call: for grounded expansion
+        self._question_vector = None
         self.last_rerank_top = None              # best raw reranker score of the last retrieval (R10)
 
         # T2/T3: the request's TimeScope (set from scope["timescope"] at the
@@ -515,6 +519,7 @@ class HybridRetrievalOrchestrator:
         self._resolve_exclusion_sets(scope)
         self._cold_hits = {}
         self._source_times = {}
+        self._question_vector = [float(x) for x in prompt_embedding] if prompt_embedding is not None else None
         if classification.context_reliance == "Zero_Shot":
             return []
         if classification.context_reliance == "Real_Time_Search":
@@ -1004,11 +1009,16 @@ class HybridRetrievalOrchestrator:
         # with center=now is numerically identical to the old NOW()-based
         # GREATEST form for past rows; as_of re-anchors center to the window
         # midpoint. One formula, mode-driven params — never fork the leg SQL.
+        # An exchange is as near as its nearest piece. One with no pieces yet is compared by the user's message.
+        pieces = settings.retrieval_meaning_unit == "pieces"
+        nearest = """LEFT JOIN (SELECT turn_id, min(embedding <=> CAST(:prompt_embedding AS halfvec)) AS away
+                                FROM episodic_pieces GROUP BY turn_id) near ON near.turn_id = id""" if pieces else ""
+        away = "COALESCE(near.away, embedding <=> :prompt_embedding)" if pieces else "embedding <=> :prompt_embedding"
         query = text(f"""
             SELECT id, raw_text, summary_text, summary_coverage, representation_verification, source_spans, abstract_text, lossless_flag, inject_raw, conversation_id, is_bookmarked, timestamp, ts_provenance,
-                (1 - (embedding <=> :prompt_embedding)) * COALESCE(decay_score, 1.0)
+                (1 - ({away})) * COALESCE(decay_score, 1.0)
                   * (1 + :recency_boost * EXP(-ABS(EXTRACT(EPOCH FROM (timestamp - :ts_center))) / 86400.0 / :recency_tau)) as score
-            FROM episodic_memory
+            FROM episodic_memory {nearest}
             WHERE embedding IS NOT NULL
             AND is_document = false
             {topic_filter}
@@ -1112,6 +1122,7 @@ class HybridRetrievalOrchestrator:
               {excl_filter}
               {privacy_filter}
               {cluster_filter}
+              {"AND e.is_document" if settings.retrieval_meaning_unit == "pieces" else ""}
             ORDER BY score DESC
             LIMIT :cand_limit
         """).bindparams(bindparam("prompt_embedding", type_=PgVector))
@@ -1575,7 +1586,7 @@ class HybridRetrievalOrchestrator:
         return rendered
 
     def _rerank(self, prompt, conversation_id, fused):
-        """rerank(), keeping the best raw score it gave any representation (log-odds of "relevant") in
+        """rerank(), keeping the best raw score it gave any text read whole (log-odds of "relevant") in
         last_rerank_top — the reranker rescue's bar (memory_source_rescue_mode, R10); None when the
         reranker scored nothing (off, failed, or no candidates)."""
         from src.retrieval import reranker
@@ -1583,12 +1594,45 @@ class HybridRetrievalOrchestrator:
 
         def scorer(pairs):
             scores = list(reranker.score_pairs(pairs))
-            scored.extend(float(s) for s in scores if s is not None)
+            scored.extend(float(s) for (_, body), s in zip(pairs, scores, strict=True) if s is not None and body not in short)
             return scores
 
+        fused = self._nearest_pieces(prompt, fused)
+        short = {f.rerank_text for f in fused if f.rerank_text}
         fused, reranked = rerank(self._rerank_query(prompt, conversation_id), fused, scorer=scorer)
         self.last_rerank_top = max(scored) if reranked and scored else None
         return fused, reranked
+
+    def _nearest_pieces(self, prompt, fragments):
+        """Give each exchange, or section of one, a short text for the reranker: how it begins and the pieces nearest to
+        the question, in their own order. Reading every one whole was most of the wait before an answer."""
+        asked = list({f.source_batch_id for f in fragments if f.source_type == "episodic" and f.source_batch_id})
+        count = settings.retrieval_rerank_pieces
+        if not (count and asked and self._question_vector is not None):
+            return fragments
+        try:
+            places = self.db.execute(text("""
+                SELECT turn_id, start, stop FROM episodic_pieces WHERE turn_id = ANY(CAST(:ids AS uuid[]))
+                ORDER BY embedding <=> CAST(:question AS halfvec), turn_id, piece"""),
+                {"question": str(self._question_vector), "ids": asked}).fetchall()
+            bodies = dict(self.db.execute(text("SELECT id, raw_text FROM episodic_memory WHERE id = ANY(CAST(:ids AS uuid[]))"),
+                                          {"ids": list({str(p.turn_id) for p in places})}).fetchall())
+        except Exception as err:
+            self._leg_degraded("nearest_pieces", err)
+            return fragments
+        near = defaultdict(list)                 # nearest first
+        for p in places:
+            near[str(p.turn_id)].append((p.start, bodies[p.turn_id][p.start:p.stop]))
+
+        def short(f):
+            pieces = near.get(f.source_batch_id) if f.source_type == "episodic" else None
+            if not pieces:
+                return f
+            # A section is judged by its own pieces; a summary holds none word for word, so by its exchange's.
+            own = pieces if f.covers_entire_source else [p for p in pieces if p[1] in f.text] or pieces
+            body = f"{f.text[:300]}\n…\n" + "\n".join(words for _, words in sorted(own[:count]))
+            return replace(f, rerank_text=body) if len(body) * 2 < len(f.text) else f    # a short one loses more than it saves
+        return [short(f) for f in fragments]
 
     def _rerank_query(self, prompt, conversation_id):
         """The reranker's query: the message, or (retrieval_rerank_query_context="recent") the user's last

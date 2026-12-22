@@ -153,6 +153,7 @@ class Settings(BaseSettings):
         "cluster_assignment": 1800,
         "cluster_merge": 10800,
         "chunk_pending_documents": 7200,
+        "write_pending_pieces": 600,
         "decay_episodic": 5400,
         "decay_codex": 5400,
         "decay_procedural": 5400,
@@ -512,6 +513,18 @@ class Settings(BaseSettings):
     document_blob_kind_sample_chars: int = 1500
     document_watch_files_per_run: int = 1
     document_catchup_docs_per_run: int = 5
+    # Pieces (src/memory/pieces.py): how long one is, and how many older exchanges one background run cuts.
+    piece_tokens: int = Field(default=60, ge=20, le=400)
+    pieces_exchanges_per_run: int = 200
+    # The reranker reads in two steps: this many of a candidate's nearest pieces, for every candidate long enough for that
+    # to halve it, then the best of those, this many, whole. Six public people, 120 questions, 2026-12-22: the same
+    # evidence found as when every candidate is read whole, from 113,000 tokens a question in place of 229,000. With 32
+    # read whole, one of the six lost 5 points in the first 4,000 tokens. 0 pieces = every candidate whole.
+    retrieval_rerank_pieces: int = Field(default=3, ge=0, le=20)
+    retrieval_rerank_whole_top: int = Field(default=48, ge=1, le=256)
+    # What a search by meaning compares a question with: the user's "message" or the "pieces" of the whole exchange.
+    # Pieces found less on the same questions (4.7 points in the first 8,000 tokens), so they stay off here.
+    retrieval_meaning_unit: Literal["message", "pieces"] = "message"
     # Tabular files are described, not dumped: a head plus a deterministic
     # sample, every column described but at most this many rendered.
     document_table_sample_rows: int = 50

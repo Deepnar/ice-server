@@ -224,7 +224,7 @@ def rerank(query, fragments, scorer=None):
         # "policy" scores only the picked text; the shorter forms stay for budget degradation.
         policy = settings.retrieval_rerank_representation == "policy"
         variants = [
-            [f.text] if policy else list(
+            [f.rerank_text] if f.rerank_text else [f.text] if policy else list(
                 dict.fromkeys(t for t in (f.text, f.degrade_text, f.abstract_text) if t)
             )
             for f in candidates
@@ -241,7 +241,9 @@ def rerank(query, fragments, scorer=None):
         for fragment, texts in zip(candidates, variants):
             values = scores[offset:offset + len(texts)]
             for text, value in zip(texts, values):
-                if value is None:
+                if value is None and fragment.rerank_text:
+                    unscored.append(replace(fragment, rerank_text=None))
+                elif value is None:
                     unscored.append(replace(fragment, text=text,
                         token_count=count_tokens(text), degrade_text=None, abstract_text=None,
                         covers_entire_source=fragment.covers_entire_source and text == fragment.text))
@@ -255,6 +257,9 @@ def rerank(query, fragments, scorer=None):
             if not ranked:
                 continue
             primary, score = ranked[0]
+            if fragment.rerank_text:         # judged by its nearest pieces, given to the model whole
+                output.append(replace(fragment, score=score))
+                continue
             margin = settings.retrieval_rerank_original_margin
             if margin and primary != fragment.text:
                 # Z2 F14: a summary/abstract stands in for the turn's own text only when it
@@ -277,6 +282,17 @@ def rerank(query, fragments, scorer=None):
                 )
             )
         output.sort(key=lambda f: f.score, reverse=True)
+        again = [i for i, f in enumerate(output) if f.rerank_text][:settings.retrieval_rerank_whole_top]
+        if again:
+            whole = list((scorer or score_pairs)([(query, output[i].text) for i in again]))
+            for i, value in zip(again, whole, strict=True):
+                if value is not None and math.isfinite(float(value)):
+                    output[i] = replace(output[i], score=float(value))
+            # A few good sentences score above the exchange they come from, so one not read whole stays below all that were.
+            floor = min(output[i].score for i in again)
+            output = [replace(f, score=min(f.score, floor)) if f.rerank_text and i not in again else f for i, f in enumerate(output)]
+            output.sort(key=lambda f: f.score, reverse=True)
+        output = [replace(f, rerank_text=None) if f.rerank_text else f for f in output]
         output.extend(unscored)
         kept = []
         if settings.retrieval_rerank_keep_unranked and settings.retrieval_rerank_min_score is None:

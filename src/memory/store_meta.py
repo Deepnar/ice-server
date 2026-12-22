@@ -59,7 +59,7 @@ def discover_vector_columns(db) -> list[tuple[str, str, int]]:
         FROM pg_attribute a
         JOIN pg_class c ON c.oid = a.attrelid
         JOIN pg_type t ON t.oid = a.atttypid
-        WHERE t.typname = 'vector' AND NOT a.attisdropped
+        WHERE t.typname IN ('vector', 'halfvec') AND NOT a.attisdropped
           AND c.relkind = 'r'
           AND c.relnamespace = 'public'::regnamespace
         ORDER BY c.relname
