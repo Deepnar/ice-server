@@ -5,6 +5,7 @@ import threading
 import time
 from collections import Counter
 from dataclasses import replace
+from typing import NamedTuple
 
 import structlog
 
@@ -83,50 +84,37 @@ def score_pairs(pairs):
 
         try:
             scores = [None] * len(pairs)
-            batch_size = settings.retrieval_rerank_batch_size
-            processing = {"text": {"truncation": False}}
+            limit = settings.retrieval_rerank_max_tokens
 
-            def fits(pair):
+            def prepared(pair, owner):
                 # The exact inference template must fit: tokenizing raw strings
                 # alone misses the instruction/chat wrapper.
-                features = _model.preprocess(
-                    [pair], prompt=instruction(), processing_kwargs=processing
-                )
-                return features["input_ids"].shape[-1] <= settings.retrieval_rerank_max_tokens
+                ids = _model.preprocess([pair], prompt=instruction(),
+                                        processing_kwargs={"text": {"truncation": False}})["input_ids"]
+                return _Unit(ids.shape[-1], ids, pair, owner)
 
             # Audit A4 (2026-10-15): an over-bound passage used to stay
             # unscored and was appended after every scored one, so the
             # longest (often densest) memories always ranked last. It is now
             # scored by its best window: every window is read, none is
             # credited for text the model did not see.
-            units, owners = [], []
+            units = []
             for index, pair in enumerate(pairs):
-                windows = [pair] if fits(pair) else _windows(pair, fits)
+                unit = prepared(pair, index)
+                if unit.size <= limit:
+                    units.append(unit)
+                    continue
+                windows = _windows(pair, lambda p: prepared(p, index).size <= limit)
                 if not windows:
                     logger.warning("retrieval_rerank_pair_unscored",
                                    reason="no_window_fits_token_bound")
                     continue
-                if len(windows) > 1:
-                    logger.info("retrieval_rerank_pair_windowed", windows=len(windows))
-                units.extend(windows)
-                owners.extend([index] * len(windows))
-            eligible = list(range(len(units)))
-            for offset in range(0, len(eligible), batch_size):
-                indices = eligible[offset:offset + batch_size]
-                batch = [units[index] for index in indices]
-                values = _model.predict(
-                        batch,
-                        batch_size=batch_size,
-                        show_progress_bar=False,
-                        activation_fn=torch.nn.Identity(),
-                        processing_kwargs=processing,
-                        device=device,
-                        logits_to_keep=1,
-                        use_cache=False,
-                    ).tolist()
-                for index, value in zip(indices, values, strict=True):
-                    owner = owners[index]
-                    scores[owner] = value if scores[owner] is None else max(scores[owner], value)
+                logger.info("retrieval_rerank_pair_windowed", windows=len(windows))
+                units.extend(prepared(window, index) for window in windows)
+            for batch in _batches(units, settings.retrieval_rerank_batch_size * limit):
+                for unit, value in zip(batch, _score_batch(batch, device), strict=True):
+                    known = scores[unit.owner]
+                    scores[unit.owner] = value if known is None else max(known, value)
             return scores
         finally:
             if device.startswith("cuda"):
@@ -134,6 +122,51 @@ def score_pairs(pairs):
                 # RAM, but return GPU residency to the answering model.
                 _model.to("cpu")
                 torch.cuda.empty_cache()
+
+
+class _Unit(NamedTuple):
+    """One text the model reads: a whole passage, or a window of one too long to read at once."""
+    size: int
+    ids: object
+    pair: tuple
+    owner: int          # which of the asked pairs its score belongs to
+
+
+def _batches(units, room):
+    """Longest first, passages of like length together, as many as fill `room` tokens once padded.
+
+    A fixed number at a time left most of the card idle: a batch is padded to its longest passage, and a
+    typical memory is several times shorter than the longest one allowed. `room` is what the largest fixed
+    batch could already take, so the most memory it can use is the same.
+    """
+    batch = []
+    for unit in sorted(units, key=lambda u: u.size, reverse=True):
+        if batch and batch[0].size * (len(batch) + 1) > room:
+            yield batch
+            batch = []
+        batch.append(unit)
+    if batch:
+        yield batch
+
+
+def _score_batch(batch, device):
+    """The model's yes-minus-no for each text, read at its last real token.
+
+    The filler goes after the text. The model reads left to right, so nothing before the filler can see it and no
+    mask is needed; with a mask the card falls back to a slower way of doing the same sums.
+    """
+    import torch
+
+    _model.to(device).eval()
+    network, answer = _model[0].model, _model[1]
+    ids = torch.zeros((len(batch), batch[0].size), dtype=torch.long)
+    for row, unit in enumerate(batch):
+        ids[row, :unit.size] = unit.ids[0]
+    with torch.inference_mode():
+        read = network.model(input_ids=ids.to(device), use_cache=False).last_hidden_state
+        last = read[torch.arange(len(batch)), torch.tensor([unit.size - 1 for unit in batch])]
+        yes, no = network.lm_head(last)[:, [answer.true_token_id, answer.false_token_id]].float().unbind(1)
+        return (yes - no).tolist()
 
 
 def candidate_pool(fragments, cap):

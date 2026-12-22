@@ -246,28 +246,27 @@ def test_complete_template_limit_is_checked_before_inference(monkeypatch):
     monkeypatch.setattr(module, "_model_key", key)
     fake = SimpleNamespace(
         preprocess=lambda *a, **kw: {"input_ids": SimpleNamespace(shape=(1, 4097))},
-        predict=lambda *a, **kw: pytest.fail("overlength evidence was scored"),
     )
     monkeypatch.setattr(module, "_model", fake)
+    monkeypatch.setattr(module, "_score_batch", lambda *a: pytest.fail("overlength evidence was scored"))
     monkeypatch.setattr(settings, "retrieval_rerank_max_tokens", 4096)
     assert module.score_pairs([("query", "evidence")]) == [None]
 
 
 def test_overlength_pair_does_not_disable_other_model_scores(monkeypatch):
-    import numpy as np
     import src.retrieval.reranker as module
     from src.memory import embedder
     monkeypatch.setattr(embedder, 'resolve_device', lambda preference: 'cpu')
     monkeypatch.setattr(module, '_model_key', (settings.retrieval_rerank_model,
         settings.retrieval_rerank_revision, settings.retrieval_rerank_device, settings.retrieval_rerank_instruction))
     calls=[]
-    def predict(batch, **kwargs):
-        calls.extend(batch)
-        return np.array([2.] * len(batch))
+    def score(batch, device):
+        calls.extend(unit.pair for unit in batch)
+        return [2.] * len(batch)
     fake=SimpleNamespace(preprocess=lambda batch, **kw:
-        {'input_ids': SimpleNamespace(shape=(1, 5000 if batch[0][1]=='large' else 50))},
-        predict=predict)
+        {'input_ids': SimpleNamespace(shape=(1, 5000 if batch[0][1]=='large' else 50))})
     monkeypatch.setattr(module, '_model', fake)
+    monkeypatch.setattr(module, '_score_batch', score)
     monkeypatch.setattr(settings, 'retrieval_rerank_max_tokens', 4096)
     assert module.score_pairs([('q','large'), ('q','small')]) == [None, 2.]
     assert calls == [('q','small')]
@@ -276,7 +275,6 @@ def test_overlength_pair_does_not_disable_other_model_scores(monkeypatch):
 def _length_model(monkeypatch, limit_chars):
     """Fake cross-encoder: a pair 'fits' when its passage is <= limit_chars;
     it scores 5.0 when the passage contains NEEDLE, else 1.0."""
-    import numpy as np
     import src.retrieval.reranker as module
     from src.memory import embedder
     monkeypatch.setattr(embedder, "resolve_device", lambda preference: "cpu")
@@ -284,13 +282,13 @@ def _length_model(monkeypatch, limit_chars):
         settings.retrieval_rerank_revision, settings.retrieval_rerank_device, settings.retrieval_rerank_instruction))
     seen = []
 
-    def predict(batch, **kwargs):
-        seen.extend(batch)
-        return np.array([5.0 if "NEEDLE" in p else 1.0 for _q, p in batch])
+    def score(batch, device):
+        seen.extend(unit.pair for unit in batch)
+        return [5.0 if "NEEDLE" in unit.pair[1] else 1.0 for unit in batch]
     monkeypatch.setattr(module, "_model", SimpleNamespace(
         preprocess=lambda batch, **kw: {"input_ids": SimpleNamespace(
-            shape=(1, 5000 if len(batch[0][1]) > limit_chars else 50))},
-        predict=predict))
+            shape=(1, 5000 if len(batch[0][1]) > limit_chars else 50))}))
+    monkeypatch.setattr(module, "_score_batch", score)
     monkeypatch.setattr(settings, "retrieval_rerank_max_tokens", 4096)
     return module, seen
 
@@ -426,3 +424,25 @@ def test_retrieval_keeps_the_best_raw_reranker_score(monkeypatch):
     monkeypatch.setattr(module, "score_pairs", fail)
     ranked, ok = o._rerank("query", None, candidates)
     assert not ok and o.last_rerank_top is None and ranked == candidates
+
+
+def test_batches_hold_like_lengths_and_never_more_than_the_room():
+    from src.retrieval.reranker import _batches, _Unit
+    sizes = [10, 4000, 30, 25, 900, 1000, 12, 11]
+    batches = list(_batches([_Unit(n, None, None, i) for i, n in enumerate(sizes)], room=4096))
+    assert sorted(u.owner for batch in batches for u in batch) == list(range(len(sizes)))
+    assert all(batch[0].size * len(batch) <= 4096 for batch in batches)
+    assert [[u.size for u in batch] for batch in batches] == [[4000], [1000, 900, 30, 25], [12, 11, 10]]
+
+
+def test_scores_return_to_the_pair_they_belong_to(monkeypatch):
+    """Batches run longest first; the answers must come back in the order asked."""
+    import src.retrieval.reranker as module
+    from src.memory import embedder
+    monkeypatch.setattr(embedder, "resolve_device", lambda preference: "cpu")
+    monkeypatch.setattr(module, "_model_key", (settings.retrieval_rerank_model,
+        settings.retrieval_rerank_revision, settings.retrieval_rerank_device, settings.retrieval_rerank_instruction))
+    monkeypatch.setattr(module, "_model", SimpleNamespace(
+        preprocess=lambda batch, **kw: {"input_ids": SimpleNamespace(shape=(1, len(batch[0][1])))}))
+    monkeypatch.setattr(module, "_score_batch", lambda batch, device: [float(unit.size) for unit in batch])
+    assert module.score_pairs([("q", "x" * n) for n in (5, 900, 40, 3000)]) == [5., 900., 40., 3000.]
