@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
 from src.api import look_again, main, memory_preparation
+from src.api.prompt_assembler import SAY_WHEN_ABSENT
 from src.memory.models import Conversation, EpisodicMemory
 from src.retrieval.orchestrator import ContextFragment, _best_of
 from tests.smoke.test_memory_for_agents import ice  # noqa: F401
@@ -96,6 +97,7 @@ def test_the_model_looks_again_and_the_person_gets_one_answer(asking):
     assert asking.looks == [([], 1000), (["tabby", "kitten"], 2000)]
     first, second = asking.said
     assert look_again.MARK in first[0]["content"] and look_again.MARK not in second[0]["content"]
+    assert SAY_WHEN_ABSENT not in first[0]["content"] and SAY_WHEN_ABSENT in second[0]["content"]      # first look, then say it is not there
     assert "looked in memory again, for: tabby; kitten." in second[0]["content"] and "The tabby is Biscuit." in json.dumps(second)
     row = asking.db.query(EpisodicMemory).one()
     assert text.count(f'"message_id": "{row.id}"') == 2          # known to the app before it is kept

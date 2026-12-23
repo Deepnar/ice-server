@@ -11,7 +11,7 @@ def test_frozen_defaults():
     assert s.turn_summaries_in_reads is False
     assert (s.memory_source_rescue_mode, s.memory_source_rescue_min_score) == ("reranker", 0.0)
     assert not (s.conversation_notes_enabled or s.batch_summaries_enabled or s.procedural_memory_enabled)
-    assert s.memory_use_instruction == "none" and s.retrieval_rerank_candidates == 256
+    assert s.memory_use_instruction == "relevance" and s.retrieval_rerank_candidates == 256
 
 
 def test_switched_off_jobs_are_never_queued_and_refuse_to_run(monkeypatch):

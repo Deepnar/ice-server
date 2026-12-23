@@ -7,16 +7,20 @@ The person sees "looking again" and then one answer. When it is still not there,
 import json
 from contextlib import aclosing
 
+from src.api.prompt_assembler import SAY_WHEN_ABSENT
+
 MARK = "LOOK_IN_MEMORY:"
 LONGEST = 400                                    # characters of what to look for
 SEARCHES = 3                                     # further searches in one look
 
 OFFER = f"""
 
-You can look in memory again: search the person's past chats, and what is known about them, once more in your own words. Do it when the person asks about something from \
-their own past, plans, work or life and what you were shown does not hold it. Do not do it when the answer is in what you were shown, or for general knowledge, writing or \
-small talk. To do it, reply with only this one line and nothing else:
-{MARK} <up to three short searches with | between them: the same thing in other words, a name or the wider subject, a sentence as it may have been said>"""
+You were shown only a part of the person's memory, and ICE can search all of it once more. When the person asks about something of their own that the conversation and the \
+context above do not contain (what was said, written, planned, decided or made before, also when they speak of it as if you knew it), do not guess, do not answer from \
+published works or general knowledge, do not ask what they mean, and do not say yet that it is not there. Reply with only this one line, which starts the search:
+{MARK} first search | second search | third search
+The searches are your own: the same thing in other words, a name or the wider subject, a sentence as it may have been said. Answer as usual when the context holds it, and \
+for general knowledge, new tasks and small talk."""
 
 LOOKED = """
 
@@ -26,6 +30,11 @@ then name up to three of the closest things you do see, each with its date, and 
 
 def looked(searches: list) -> str:
     return LOOKED.format(words=", for: " + "; ".join(searches) if searches else "")
+
+
+def offered(messages: list) -> list:
+    """The prompt of the first try. "Say that it is not there" is left out until ICE has looked twice: with both, the model said so and did not look."""
+    return with_note([{**m, "content": m["content"].replace(SAY_WHEN_ABSENT, "")} if m["role"] == "system" else m for m in messages], OFFER)
 
 
 def with_note(messages: list, note: str) -> list:

@@ -653,11 +653,10 @@ class Settings(BaseSettings):
     conversation_summary_max_words: int = 250
     conversation_summary_chunk_words: int = 3500
     conversation_note_prompt_tokens: int = 650
-    # A sentence in the system prompt on how to use memory (S9 ablation, pre-registration revision 10;
-    # maintainer 2026-11-05): "relevance" — use memory only where it bears on the message, and say a
-    # thing was not discussed rather than guess. Off in the frozen system: R7 showed memory answering
-    # never-said questions (B 53% vs 80% with none) and intruding into messages that need none.
-    memory_use_instruction: Literal["none", "relevance"] = "none"
+    # A sentence in the system prompt on how to use memory: "relevance" says to use it only where it bears on the message, and to say
+    # that a thing was not discussed rather than guess. Off in the evaluated system, on here since 2026-12-23: in the paper's parts test it
+    # cost no accuracy (+0.3 points, 95% -3.5 to +4.2), and with the answer truly absent the model made one up in 4 of 19 questions instead of 9.
+    memory_use_instruction: Literal["none", "relevance"] = "relevance"
 
     # G11: a turn is batch-summarised once its decay falls below the retrieval
     # floor OR it passes this age, whichever comes first. Handed to G9 by G11.

@@ -833,7 +833,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
 
                 wish = []
                 if may_look:
-                    to_send = look_again.with_note(messages, look_again.OFFER)
+                    to_send = look_again.offered(messages)
                 async for chunk in look_again.answer_or_wish(answering(), wish, user_message) if may_look else answering():
                     yield chunk
                 if wish and not stop_asked.is_set():
