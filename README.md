@@ -73,6 +73,7 @@ which memories it used.
 | `ice start` · `ice stop` | memories stay when it stops |
 | `ice doctor` | what is missing, and what to do |
 | `ice backup` · `ice restore FILE` | every memory, in one file |
+| `ice models` | models from other servers, below |
 | `ice update` | backs up first |
 
 ICE answers only to this computer. There is no sign-in yet, so do not open its port to a network.
@@ -85,6 +86,7 @@ ICE answers only to this computer. There is no sign-in yet, so do not open its p
 | `GET /v1/models` | `ice-proxy` lets ICE choose; any other name is that model |
 | `GET /chats`, `GET /chats/{id}` | the chats, a search, and one chat's messages with the memories each answer used |
 | `GET /chats/{id}/memory`, `PUT …` | what this chat may remember. `uses`: `everything`, `project` (its project's chats), `chosen` (chats you pick), `this_chat`, `private` (nothing goes in, nothing is learned). Also only some subjects, what to leave out, and whether other chats may use this one |
+| `/providers` | models from other servers: an online service with your own key, or LM Studio, llama.cpp, vLLM or another Ollama at home |
 | `look_in` in a chat request or in `/memory/recall` | chats named for this one message ("@that chat"): only they are searched |
 | `/projects` | a group of chats, with a code folder or without; `kept_apart` closes it to every other chat |
 | `POST /memory/recall`, `POST /memory/keep` | for an app whose own agent answers: ICE's memory for one message, then the finished exchange back. Send the message and the final answer, not what the agent's tools read |
@@ -97,6 +99,23 @@ ICE answers only to this computer. There is no sign-in yet, so do not open its p
 | `GET /background`, `POST /background/run` | what ICE is doing by itself, what waits, when each job ran; do it now. The setting `background_hours` (`22:00-07:00 Asia/Kolkata`) keeps learning to those hours |
 | `GET /export` | every memory in one zip of plain text files. The exact copy that can be put back is `./ice backup` and `./ice restore` |
 | `GET /doctor` | what works and what is missing |
+
+## Models from other servers
+
+ICE answers with a model in Ollama. It can also ask one elsewhere, and its memory works the same:
+
+```bash
+ice models add openrouter
+```
+
+It asks for the key without showing it. `openai`, `anthropic`, `google`, `groq`, `mistral`, `deepseek`, `xai` and `together` are known by name; any other address that speaks OpenAI's way works too, such as
+`http://localhost:1234` for LM Studio. The models then appear in every app as `openrouter/...`.
+
+- **Online means your words leave your computer**, and so do the memories ICE adds to them. ICE marks such models as `online` and never picks one by itself: you choose it in the chat, or as the setting `answer_model`.
+- With `--only-this-chat` a provider is never sent what your other chats hold.
+- **The key** is kept in one file that only your user can read. It is not in the database, an export, a backup or a log. After restoring a backup you give it again.
+- If an online model fails, ICE says why. It does not let another model answer in its name.
+- ICE's background work stays on your own computer, with the small model in Ollama.
 
 ## Work on it
 

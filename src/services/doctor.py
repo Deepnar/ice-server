@@ -8,6 +8,7 @@ from sqlalchemy import text
 from src.api.config import settings
 from src.api.db import engine
 from src.paths import resolve
+from src.services.errors import ValidationError
 from src.setup_models import MODELS, cached
 
 GB = 1024 ** 3
@@ -54,8 +55,22 @@ def _ollama():
     return rows
 
 
+def _providers():
+    from src.api.db import SessionLocal
+    from src.services import providers
+    rows = []
+    with SessionLocal() as db:
+        for p in providers.listed(db):
+            try:
+                providers.look(p["url"], providers._key(db, p["name"]), timeout=4.0)
+                rows.append(_row(p["name"], not p["key_missing"], f"{p['where']}, {len(p['models'])} models" if not p["key_missing"] else "its key is missing", "add its key again"))
+            except ValidationError as exc:
+                rows.append(_row(p["name"], False, str(exc), "check its address and key, or remove it"))
+    return rows
+
+
 def check() -> dict:
     missing = [m for m in MODELS if not cached(*m)]
-    rows = [*_database(), _card(), *_ollama(),
+    rows = [*_database(), _card(), *_ollama(), *_providers(),
             _row("ICE's own models", not missing, "on disk" if not missing else "missing: " + ", ".join(m[0] for m in missing), "run `ice update`")]
     return dict(ok=all(r["ok"] for r in rows), checks=rows)

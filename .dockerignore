@@ -1,6 +1,7 @@
 .git
 .venv
 .env*
+model_keys.json*
 **/__pycache__
 logs
 tests

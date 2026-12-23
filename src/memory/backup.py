@@ -16,6 +16,7 @@ Backups are LOCAL AND PRIVATE — they contain the full memory store and the
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -154,7 +155,8 @@ def run_backup(out_dir: str | Path = "backups", tag: str | None = None,
 
         env_file = REPO_ROOT / ".env"
         if env_file.is_file():
-            shutil.copy2(env_file, staging / "env.snapshot")
+            # The settings, without the keys of online services: an archive gets copied around, and a key can be made again.
+            (staging / "env.snapshot").write_text(re.sub(r"(?mi)^(\s*(?:export\s+)?\w*(?:KEY|TOKEN|SECRET)\w*\s*=).*$", r"\1", env_file.read_text()))
 
         (staging / "backup_info.json").write_text(
             json.dumps(_backup_info(database_url), indent=2))

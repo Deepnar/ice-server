@@ -1583,6 +1583,18 @@ standalone conversation/slot28 passed; no answer-quality or context-saving claim
 
 ICE does not train its own generation models; it routes each turn to the best locally-served model from a dynamically-populated registry.
 
+### **9.0 Models on other servers (F11, `services/providers.py`, 2026-12-23)**
+
+A model named `<provider>/<its model>` is answered by that provider; every other name goes to ICE's own Ollama as before. `providers.find` returns the server, the model's own name, its window, where it is and the key; the chat route and an app's own small jobs both use it.
+
+- **What a server is** is found by asking it: `/api/tags` (another Ollama, spoken to natively), `/api/v0/models` (LM Studio), else OpenAI's list, with llama.cpp's `/props` for the real size. The first two only for addresses at home. Size of a model: what the person said, then what the server said, then `unknown_window_home` or `unknown_window_online`; one LM Studio has not loaded counts as `unknown_window_home`.
+- **Lists** are kept in `store_meta` (`providers`), believed for a minute at home and a day online; a server that is off keeps its old list.
+- **The key** is in `model_keys.json` (`$ICE_DATA`, or the install folder), mode 0600, by database and provider. Redirects are not followed, plain http to an online address is refused, a new address needs the key again, a failure is told by its status and never by the service's own words. A backup's `env.snapshot` has every `KEY`, `TOKEN` and `SECRET` emptied.
+- **Where** (`this computer`, `your network`, `online`) comes from looking the address up; one that cannot be looked up is online. It is in `/providers`, in `/v1/models` and in the `generating` event. A cloud model inside Ollama (`remote_host`) is online too, and is not confirmed for routing.
+- **`memories: false`**: the scope is this chat alone and the notes about the person stay out. `look_in` still works: the person named that chat.
+- **Failure:** no other model takes over for a provider's; the timeout fallback is for ICE's own Ollama only. `answer_model` replaces routing when the app leaves the choice to ICE.
+- Not here: choosing online or local by difficulty, and background work on a provider (it needs Ollama).
+
 ### **9.1 Dynamic registry**
 
 The registry is persisted at models/model_registry.json (\{"models": \{name: entry\}, "updated_at": …\}). populate_from_ollama() queries \{ollama_base_url\}/api/tags, and for each model not already in the registry: (i) fetches Hugging Face model-card tags via https://huggingface.co/api/models/\{id\} (with an _ollama_name_to_hf_id best-effort mapping — qwen2.5 → Qwen/Qwen2.5-7B-Instruct, gemma4 → google/gemma-4-7b-it, etc.); (ii) if HF tags are non-empty, maps them through HF_TOPIC_MAP and HF_INTENT_MAP (e.g. code/coding/programming/python → Software_&_Tech + Generation; creative/roleplay/storytelling → Creative_&_Media + Generation; finance → Business_&_Finance + Analysis_&_Summarization) and marks confirmed = True; (iii) otherwise falls back to LLM tagging with Qwen/Qwen2.5-3B-Instruct-AWQ (temperature=0.0, max_tokens=150) and marks confirmed = False. Each entry records topic_tags, intent_tags, priority (default 5), context_window (default 8192), confirmed, base_url, added_at.
@@ -1624,6 +1636,7 @@ api/main.py constructs FastAPI(title="ICE Proxy", description="Infinite Context 
 | **POST** | /memory/recall | the memory for one message, for an app whose own agent answers. `chat_turn(only_memory=True)`: the same steps as a chat message up to the prompt, so both recall alike; returned without ICE's instructions, the chat's last messages and the question (`prompt_assembler.memory_text`). `memory_tokens` lowers the budget when ICE does not know the answering model |
 | **POST** | /memory/keep | store an exchange another agent answered, once per the app's own `id`, through the same `store_exchange` as chat; incognito chats stay private |
 | **POST** | /chats/\{id\}/stop | end the answer being written (`src/api/stopping.py`); `stopped` is false when there is none |
+| **GET/POST/PUT/DELETE** | /providers, /providers/\{name\}, …/refresh, /providers/suggestions | models on other servers (§9.0); `suggestions` lists known services and what answers on this computer |
 | **GET/PUT** | /settings, /settings/\{name\} | the settings an app may change (`src/services/app_settings.py`): a fixed list, each read live, kept in `store_meta` under `app_settings`, loaded by `create_core()`, winning over `.env`; value null puts it back |
 | **POST** | /upload/document, /upload/import | the body is the file, `filename` in the query (`src/services/uploads.py`); kept under `$ICE_DATA/uploads` because the sliced job reads it again, removed with its document, or a day after an import no longer needs it; `upload_max_mb` |
 | **GET** | /graph, /graph/entities, /graph/entities/{id} | `services/entities.py`, conversation entities only (code stays behind `ice_where` and `arch_doc`). Picture: up to 200 things and a line, with its number of facts, between two that share a current fact a message still backs; `around` draws one and its nearest. Page: names, note, facts now and before, what it is seen with, what was merged into it. Every fact of one thing, paged: `/facts?entity_id=` |

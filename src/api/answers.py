@@ -34,7 +34,7 @@ async def only_the_answer(chunks):
             answered = answered or '"content"' in chunk
             yield chunk
     if failed and not answered:
-        yield "data: " + json.dumps({"error": {"message": f"ICE got no answer from the model: {failed.get('reason')}", "type": "upstream_error"}}) + "\n\n"
+        yield "data: " + json.dumps({"error": {"message": f"ICE got no answer from the model: {failed.get('message') or failed.get('reason')}", "type": "upstream_error"}}) + "\n\n"
         yield "data: [DONE]\n\n"
 
 
@@ -57,7 +57,7 @@ async def collect(chunks, model: str) -> dict:
                 parts.append((choice.get("delta") or {}).get("content") or "")
                 finish = choice.get("finish_reason") or finish
     if failed and not "".join(parts):
-        return {"error": {"message": f"ICE got no answer from the model: {failed.get('reason')}", "type": "upstream_error"}}
+        return {"error": {"message": f"ICE got no answer from the model: {failed.get('message') or failed.get('reason')}", "type": "upstream_error"}}
     return {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "object": "chat.completion", "created": int(time.time()), "model": model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(parts)}, "finish_reason": finish or "stop"}],
             **({"usage": usage} if usage else {})}

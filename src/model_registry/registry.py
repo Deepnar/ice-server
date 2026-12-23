@@ -268,6 +268,7 @@ def populate_from_ollama():
         name = m.get("name", m.get("model", "unknown"))
         if name in reg["models"]:
             continue
+        cloud = bool(m.get("remote_host"))        # Ollama would send it on to its cloud: ICE never chooses such a model by itself
 
         # 1) Try Hugging Face (with Ollama→HF mapping)
         suggestion = _fetch_hf_tags(name)
@@ -284,7 +285,7 @@ def populate_from_ollama():
             "intent_tags": suggestion.get("intent_tags", []),
             "priority": 5,
             "context_window": 8192,
-            "confirmed": confirmed,
+            "confirmed": confirmed and not cloud,
             "base_url": None,
             "added_at": time.time(),
         }

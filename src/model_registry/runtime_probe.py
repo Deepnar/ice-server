@@ -57,7 +57,7 @@ def observed_context_window(model_name: str) -> dict:
     if cached is not None:
         return cached
 
-    out = {"runtime": None, "gguf_max": None, "source": "unavailable"}
+    out = {"runtime": None, "gguf_max": None, "source": "unavailable", "remote": False}
     base = settings.ollama_base_url.rstrip("/")
     try:
         with httpx.Client(timeout=settings.runtime_probe_timeout) as client:
@@ -70,6 +70,7 @@ def observed_context_window(model_name: str) -> dict:
                         break
             show = client.post(f"{base}/api/show", json={"model": model_name})
             if show.status_code == 200:
+                out["remote"] = bool(show.json().get("remote_host"))      # Ollama passes such a model on to its own cloud
                 info = show.json().get("model_info") or {}
                 # The key is architecture-prefixed (gemma4.context_length,
                 # qwen3.context_length, ...) — read whatever arch this is
@@ -86,6 +87,12 @@ def observed_context_window(model_name: str) -> dict:
 
     _cache[model_name] = (time.monotonic() + settings.runtime_probe_cache_ttl_seconds, out)
     return out
+
+
+def where_it_runs(model_name: str, base_url: str) -> str:
+    """Whether a message to this model of ICE's own Ollama stays here. Ollama's cloud models look like any other in its list."""
+    from src.services.providers import ONLINE, where
+    return ONLINE if observed_context_window(model_name).get("remote") else where(base_url)
 
 
 def log_window_truth(log, model_name: str, registry_window, budget_derived: int) -> dict:

@@ -2,7 +2,7 @@
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import AsyncIterator
 
 import httpx
@@ -19,6 +19,7 @@ class GenerationRequest:
     url: str
     body: dict
     native: bool
+    headers: dict = field(default_factory=dict, repr=False)      # may hold a key: never printed
 
 
 class UpstreamGenerationError(Exception):
@@ -33,14 +34,14 @@ class UpstreamGenerationError(Exception):
 
 def build_generation_request(model: str, messages: list, prompt_tokens: int,
                              serving_window: int | None, base_url: str,
-                             local_ollama: bool) -> GenerationRequest:
+                             local_ollama: bool, headers: dict | None = None, whole_address: bool = False) -> GenerationRequest:
     body = {"model": model, "messages": messages, "stream": True}
     base = base_url.rstrip("/")
     if not local_ollama:
         if settings.token_usage_reconciliation:
             body["stream_options"] = {"include_usage": True}
-        suffix = "/chat/completions" if base.endswith("/v1") else "/v1/chat/completions"
-        return GenerationRequest(f"{base}{suffix}", body, False)
+        suffix = "/chat/completions" if whole_address or base.endswith("/v1") else "/v1/chat/completions"
+        return GenerationRequest(f"{base}{suffix}", body, False, headers or {})
 
     if settings.ollama_send_num_ctx:
         ceiling = max(1, int(settings.ollama_num_ctx_max))
@@ -63,7 +64,7 @@ def build_generation_request(model: str, messages: list, prompt_tokens: int,
     else:
         logger.warning("ollama_num_ctx_disabled", model=model,
                        reason="native request has no explicit context window")
-    return GenerationRequest(f"{base}/api/chat", body, True)
+    return GenerationRequest(f"{base}/api/chat", body, True, headers or {})
 
 
 async def _check_status(response: httpx.Response) -> None:
@@ -85,6 +86,17 @@ async def _check_status(response: httpx.Response) -> None:
     )
 
 
+def _raise_streamed_error(line: str) -> None:
+    """Some services begin an answer with 200 and send the failure inside it."""
+    try:
+        error = json.loads(line).get("error")
+    except (ValueError, AttributeError):
+        return
+    if error:
+        code = error.get("code") if isinstance(error, dict) else None
+        raise UpstreamGenerationError(str(code or "streamed_error"), code if isinstance(code, int) else 0)
+
+
 def _sse(data: dict) -> str:
     return "data: " + json.dumps(data, ensure_ascii=False) + "\n\n"
 
@@ -103,6 +115,8 @@ async def stream_generation_response(response: httpx.Response,
                 line, pending = pending.split("\n", 1)
                 if line.strip() == "data: [DONE]":
                     state["complete"] = True
+                elif line.startswith("data:") and '"error"' in line:
+                    _raise_streamed_error(line[5:])
             yield chunk
         if pending.strip() == "data: [DONE]":
             state["complete"] = True

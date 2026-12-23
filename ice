@@ -75,11 +75,13 @@ case "${1:-help}" in
   backup) shift; backup "$@" ;;
   restore) shift; restore "$@" ;;
   update) update ;;
+  models) shift; compose exec ice python -m src.services.providers "${@:-list}" ;;
   *) cat <<'H'
 ice start      start ICE                ice stop       stop it; memories stay
 ice open       open the chat page       ice restart    start it again
 ice doctor     what is missing          ice logs       what it is doing (ice logs db: the database)
 ice backup     save every memory        ice restore F  bring a backup back
+ice models     models from other servers: ice models add openrouter | list | remove NAME
 ice update     back up, then get the newest version
 H
   ;;

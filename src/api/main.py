@@ -43,6 +43,7 @@ from src.api.memory_preparation import prepare_memory_context
 from src.api.prompt_assembler import bookmarked_turn_texts, memory_text
 from src.api.routers import app as app_router
 from src.api.routers import chats, facts, graph, memory_slots, projects, user_control
+from src.api.routers import providers as providers_router
 from src.api.routers.adapter import service_errors
 from src.classifier.classifier import PyTorchClassifier
 from src.memory.conversation_stats import conversation_pressure
@@ -57,9 +58,9 @@ from src.model_registry.registry import (
     get_model_context_window,
     load_registry,
 )
-from src.model_registry.runtime_probe import log_window_truth, serving_window
+from src.model_registry.runtime_probe import log_window_truth, serving_window, where_it_runs
 from src.retrieval.timescope import detect_timescope, to_scope_dict
-from src.services import chat_memory
+from src.services import chat_memory, providers
 from src.services.scoping import resolve_retrieval_scope
 
 PAGE = Path(__file__).resolve().parents[1] / "web" / "index.html"
@@ -111,6 +112,7 @@ app.include_router(facts.router)
 app.include_router(graph.router)
 app.include_router(memory_slots.router)
 app.include_router(projects.router)
+app.include_router(providers_router.router)
 app.include_router(user_control.router)
 
 
@@ -127,8 +129,10 @@ def doctor():
 
 
 @app.get("/v1/models")
-def models():
-    return client_chat.model_list(load_registry()["models"], settings.default_fallback_model)
+def models(db: Session = Depends(get_db)):
+    listed = client_chat.model_list(load_registry()["models"], settings.default_fallback_model)
+    listed["data"] += providers.model_entries(db)
+    return listed
 
 
 @app.get("/", include_in_schema=False)
@@ -464,7 +468,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
 
     if not only_memory and client_chat.is_apps_own_job(request.headers, asked):
         log.info("apps_own_job", stored=False)
-        return await pass_through(messages, model_name, streamed)
+        return await pass_through(db, messages, model_name, streamed)
 
     look_in = body.get("look_in") or []            # chats the person named for this message
     if look_in:
@@ -485,6 +489,12 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     conv_row = db.query(Conversation).filter_by(id=conversation_id).first()
     scope = resolve_retrieval_scope(db, conv_row, look_in)
     is_private_conversation = bool(conv_row and conv_row.memory_scope_type == "none")
+    if (model_name == "ice-proxy" or "model" not in body) and settings.answer_model:
+        model_name = settings.answer_model
+    other = await asyncio.to_thread(providers.find, db, model_name)      # a model on another server, or None
+    this_chat_only = is_private_conversation or (other is not None and not other.memories)
+    if this_chat_only and not is_private_conversation and not look_in:
+        scope = {"conversation_ids": [str(conversation_id)]}
 
     # C11: deterministic slash commands — parsed AFTER conversation/scope
     # resolution (they need the conv row) and BEFORE classification (a
@@ -564,7 +574,9 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     # assembled first and selected after — with two duplicated selection blocks,
     # the first silently overwritten, and a stray ollama_url override that
     # killed registry base_url routing entirely; all removed, G20).
-    if body.get("model", "default") == "ice-proxy":
+    if other is not None:
+        generation_base_url, local_ollama = other.url, other.native
+    elif model_name == "ice-proxy":
         if conv_row.sticky_model and conv_row.consecutive_shifts < 3:
             model_name = conv_row.sticky_model
             model_base_url = None
@@ -579,7 +591,8 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         local_ollama = (model_base_url is None or
                         model_base_url.rstrip("/") == settings.ollama_base_url.rstrip("/"))
     else:
-        model_name = body.get("model", get_fallback_model())
+        if model_name == "default" and "model" not in body:
+            model_name = get_fallback_model()
         generation_base_url = settings.ollama_base_url
         local_ollama = True
     db.commit()  # persist the stickiness state (shift counter + sticky model)
@@ -589,12 +602,13 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     # model — the registry said 64,000, the runner had allocated 32,768, and
     # the derived budget was 40,000, i.e. already over the real window before
     # a single token of answer. log_window_truth emits all four every request.
-    registry_window = get_model_context_window(model_name)
+    registry_window = other.window if other else get_model_context_window(model_name)
     effective_window = registry_window
-    if settings.context_use_serving_window:
+    if settings.context_use_serving_window and other is None:
         effective_window = serving_window(model_name, registry_window)
     total_budget = derive_total_budget(effective_window, settings)
-    log_window_truth(log, model_name, registry_window, total_budget)
+    if other is None:
+        log_window_truth(log, model_name, registry_window, total_budget)
 
     # C16: the user's own message is part of the arithmetic now. It never was:
     # on the turn where someone pastes 10,000 words, ICE added its full memory
@@ -640,7 +654,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     memory_slots_list = await asyncio.to_thread(
         lambda: db.query(MemorySlot).filter_by(is_active=True).all()
     )
-    if is_private_conversation:                    # it knows nothing about the person but what is said in it
+    if this_chat_only:                             # told nothing about the person but what is said in it
         memory_slots_list = [s for s in memory_slots_list if s.scope_tier == "conversation"]
 
     # E4 (D6): coding-scoped conversations get the project session-start
@@ -718,18 +732,23 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     model_to_use = model_name
     generation_state = {"complete": False, "model_used": model_to_use}
 
+    answers_where = other.where if other else await asyncio.to_thread(where_it_runs, model_name, generation_base_url)
+
     async def generate():
         nonlocal model_to_use
 
         async def forward(model: str, base_url: str, native: bool,
                           window: int | None, segment: list[str]):
+            sent = other if other is not None and model == other.name else None
             request_spec = build_generation_request(
-                model, messages, prompt_tokens, window, base_url, native)
+                sent.model if sent else model, messages, prompt_tokens, window, base_url, native,
+                providers.headers(sent.key) if sent else None, sent is not None)
             timeout = httpx.Timeout(settings.foreground_read_timeout_seconds,
                                     connect=10.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
                 async with client.stream("POST", request_spec.url,
-                                         json=request_spec.body) as response:
+                                         json=request_spec.body,
+                                         headers=request_spec.headers) as response:
                     async for chunk in stream_generation_response(
                             response, request_spec, generation_state):
                         segment.append(chunk)
@@ -765,7 +784,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         yield sse_event("memories", {"conversation_id": str(conversation_id), "memories": memories})
 
         # SSE: generating
-        yield sse_event("generating", {"model": model_to_use})
+        yield sse_event("generating", {"model": model_to_use, "where": answers_where, "server": other.server if other else None})
 
         # The outer try/finally guarantees
         # generation_finished fires even on a client disconnect mid-stream.
@@ -782,6 +801,10 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
                                 effective_window, primary_segment), stop_asked):
                     yield chunk
             except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
+                if other is not None:              # the person chose it: another model does not answer in its name
+                    log.warning("provider_timeout", model=model_to_use, error_type=type(e).__name__)
+                    yield sse_event("degraded", {"reason": "provider_timeout", "message": providers.why(other.server, 0, "it took too long")})
+                    return
                 log.warning("primary_model_timeout", model=model_to_use,
                             error_type=type(e).__name__)
                 yield sse_event("degraded", {"reason": "primary_model_timeout", "fallback": get_fallback_model()})
@@ -809,6 +832,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
                           context_tokens=e.context_tokens)
                 yield sse_event("degraded", {
                     "reason": e.reason, "status": e.status_code,
+                    **({"message": providers.why(other.server, e.status_code, e.reason)} if other else {}),
                     "prompt_tokens": e.prompt_tokens,
                     "context_tokens": e.context_tokens,
                 })
@@ -818,7 +842,8 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
                 # record of why.
                 log.error("streaming_failed", model=model_to_use,
                           error_type=type(e).__name__)
-                yield sse_event("degraded", {"reason": "streaming_error"})
+                yield sse_event("degraded", {"reason": "streaming_error",
+                                             **({"message": providers.why(other.server, 0, "it cannot be reached")} if other else {})})
             if stop_asked.is_set() and not generation_state["complete"]:
                 generation_state["stopped"] = True
                 yield "data: [DONE]\n\n"
@@ -873,7 +898,7 @@ class _Message:
 
     def __init__(self, asked: ForMessage):
         self.headers = {"X-ICE-Conversation-ID": asked.conversation_id}
-        self.body = {"model": asked.model or get_fallback_model(), "memory_tokens": asked.memory_tokens, "look_in": asked.look_in,
+        self.body = {"model": asked.model or settings.answer_model or get_fallback_model(), "memory_tokens": asked.memory_tokens, "look_in": asked.look_in,
                      "messages": [{"role": "user", "content": asked.message}]}
 
     async def json(self):
@@ -918,17 +943,20 @@ async def respond(chunks, model: str, streamed: bool, conversation_id=None, with
                              headers={"Cache-Control": "no-cache", "Connection": "keep-alive", **headers})
 
 
-async def pass_through(messages: list, model: str, streamed: bool):
+async def pass_through(db: Session, messages: list, model: str, streamed: bool):
     """An app's own small job, straight to the model: no memory in, nothing stored."""
     if model in ("ice-proxy", "default"):
-        model = get_fallback_model()
-    window = await asyncio.to_thread(serving_window, model, get_model_context_window(model))
+        model = settings.answer_model or get_fallback_model()
+    other = await asyncio.to_thread(providers.find, db, model)
+    window = other.window if other else await asyncio.to_thread(serving_window, model, get_model_context_window(model))
 
     async def chunks():
-        spec = build_generation_request(model, messages, count_tokens_messages(messages), window, settings.ollama_base_url, True)
+        spec = build_generation_request(other.model if other else model, messages, count_tokens_messages(messages), window,
+                                        other.url if other else settings.ollama_base_url, other is None or other.native,
+                                        providers.headers(other.key) if other else None, other is not None)
         timeout = httpx.Timeout(settings.foreground_read_timeout_seconds, connect=10.0)
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client, client.stream("POST", spec.url, json=spec.body) as response:
+            async with httpx.AsyncClient(timeout=timeout) as client, client.stream("POST", spec.url, json=spec.body, headers=spec.headers) as response:
                 async for chunk in stream_generation_response(response, spec, {}):
                     yield chunk
         except (httpx.HTTPError, UpstreamGenerationError) as e:

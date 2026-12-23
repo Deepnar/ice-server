@@ -22,6 +22,7 @@ CHANGEABLE = {
     "context_budget_max": ("The most memory an answer may be given, in tokens. More finds more, and answers begin later.", 2_000, 40_000),
     "session_gap_minutes": ("Minutes of silence after which a chat counts as a new sitting.", 5, 1_440),
     "new_chats_use": ("What a new chat remembers from the others until you choose for that chat: everything, this_chat (only itself), private (nothing, and nothing is learned from it).", None, None),
+    "answer_model": ("The model that answers when the app leaves the choice to ICE. Empty: ICE chooses among those in Ollama. A model of an online provider is asked over the internet.", None, None),
     "background_hours": ("When ICE may learn from your chats: empty for whenever it is quiet, or hours like 22:00-07:00 Asia/Kolkata.", None, None),
     "foreground_read_timeout_seconds": ("Seconds to wait for the model before trying the fallback model.", 10, 3_600),
     "memory_fading_enabled": ("Old exchanges lose strength and are put away. Off, because ICE found less with it.", None, None),

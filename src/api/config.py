@@ -146,6 +146,12 @@ class Settings(BaseSettings):
     # for the hours; what is learned from a chat does.
     background_hours: str = ""
     # What a new chat uses until its person chooses otherwise (services/chat_memory.py).
+    # The model that answers when an app leaves the choice to ICE: empty for ICE's own routing among the models in Ollama, or a name such as
+    # openrouter/qwen/qwen3-coder (services/providers.py).
+    answer_model: str = ""
+    # How much text a model on another server is taken to hold when that server does not say.
+    unknown_window_home: int = 8_192
+    unknown_window_online: int = 32_768
     new_chats_use: Literal["everything", "this_chat", "private"] = "everything"
     # D6/H5: fine-tune never runs unattended. Enough curated labels + a
     # session end → run only if auto_finetune, else one pending review-queue
