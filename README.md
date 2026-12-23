@@ -89,6 +89,8 @@ ICE answers only to this computer. There is no sign-in yet, so do not open its p
 | `/user-control`, `/memory-slots` | what ICE remembers: read, change, undo, refuse, delete |
 | `POST /upload/document?filename=…`, `POST /upload/import?filename=…` | send a document, or chats exported from ChatGPT, Claude, DeepSeek or Gemini: the zip as it came, or a file in it. The body is the file itself; `dry_run=true` lists the chats in it and how long it takes; `POST /user-control/import` with its `source_path` and `only` (the keys of some chats) starts just those. All of it can be searched within minutes; the facts follow |
 | `GET /settings`, `PUT /settings/{name}` | the settings an app may change; a change holds at once and after a restart |
+| `GET /facts` | what ICE believes, and where each fact came from: correct it, remove it, put it back |
+| `GET /graph`, `/graph/entities` | the people, places and things ICE knows: a picture to draw, a list, a page for each; rename one, write a note, merge two that are one, split them again |
 | `GET /background`, `POST /background/run` | what ICE is doing by itself, what waits, when each job ran; do it now. The setting `background_hours` (`22:00-07:00 Asia/Kolkata`) keeps learning to those hours |
 | `GET /export` | every memory in one zip of plain text files. The exact copy that can be put back is `./ice backup` and `./ice restore` |
 | `GET /doctor` | what works and what is missing |

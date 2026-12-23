@@ -16,9 +16,10 @@ class Wording(BaseModel):
 
 
 @router.get("")
-def list_facts(search: str = "", chat_id: str = "", state: str = "current", limit: int = 50, offset: int = 0, db: Session = Depends(get_db)):
+def list_facts(search: str = "", chat_id: str = "", state: str = "current", limit: int = 50, offset: int = 0, entity_id: str = "",
+               db: Session = Depends(get_db)):
     with service_errors():
-        return facts.list_facts(db, search, chat_id, state, limit, offset)
+        return facts.list_facts(db, search, chat_id, state, limit, offset, entity_id)
 
 
 @router.get("/{fact_id}")

@@ -42,7 +42,7 @@ from src.api.memory_decision import (
 from src.api.memory_preparation import prepare_memory_context
 from src.api.prompt_assembler import bookmarked_turn_texts, memory_text
 from src.api.routers import app as app_router
-from src.api.routers import chats, facts, memory_slots, projects, user_control
+from src.api.routers import chats, facts, graph, memory_slots, projects, user_control
 from src.classifier.classifier import PyTorchClassifier
 from src.memory.conversation_stats import conversation_pressure
 from src.memory.models import Conversation, EpisodicMemory, MemorySlot
@@ -106,6 +106,7 @@ async def only_this_computer(request: Request, call_next):
 app.include_router(app_router.router)
 app.include_router(chats.router)
 app.include_router(facts.router)
+app.include_router(graph.router)
 app.include_router(memory_slots.router)
 app.include_router(projects.router)
 app.include_router(user_control.router)

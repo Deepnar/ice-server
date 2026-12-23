@@ -21,6 +21,7 @@ from sqlalchemy.orm.attributes import flag_modified
 logger = structlog.get_logger("ice.workers.codex_ops")
 
 SOURCE = "maintenance_agent"
+_ABSENT = object()
 
 
 def _run_batch(agent_run_id) -> Tuple[uuid.UUID, Optional[str]]:
@@ -230,9 +231,8 @@ def merge_entities(db, keep_id, absorb_id, agent_run_id=None) -> dict:
 
 def unmerge_entities(db, merge_event_id, agent_run_id=None) -> dict:
     """CODEX_V4 D12: reverse one merge exactly, from its entity_merged event's
-    undo record. Owns its transaction. The keeper's aliases / tags / properties /
-    description return to their pre-merge values (a later edit to the keeper is
-    overwritten — journaled, so it stays recoverable)."""
+    undo record. Owns its transaction. The keeper loses what the merge gave it
+    (names, tags, properties, a longer description); what was edited since stays."""
     from src.memory.models import CodexEdge, CodexEntity, CodexEvent, CodexFactEntity
     from src.retrieval.evolution import log_description_update
 
@@ -248,13 +248,17 @@ def unmerge_entities(db, merge_event_id, agent_run_id=None) -> dict:
     for key, value in undo["absorb_before"].items():
         setattr(absorb, key, value)
     flag_modified(absorb, "properties")
-    old_desc = keep.description
-    keep.aliases = undo["keep_before"]["aliases"]
-    keep.tags = undo["keep_before"]["tags"]
-    keep.properties = undo["keep_before"]["properties"]
+    # Only what the merge added is taken back: a name, note or property the person gave the keeper since stays.
+    before, brought = undo["keep_before"], undo["absorb_before"]
+    names = {*brought["aliases"], brought["canonical_name"]} - {*before["aliases"]}
+    keep.aliases = [a for a in keep.aliases or [] if a not in names]
+    tags = {*(absorb.tags or [])} - {*before["tags"]}
+    keep.tags = [t for t in keep.tags or [] if t not in tags]
+    keep.properties = {k: v for k, v in (keep.properties or {}).items()
+                       if k in before["properties"] or brought["properties"].get(k, _ABSENT) != v}
     flag_modified(keep, "properties")
-    if undo["keep_before"]["description"] != old_desc:
-        keep.description = undo["keep_before"]["description"]
+    if keep.description != before["description"] and keep.description == absorb.description:
+        old_desc, keep.description = keep.description, before["description"]
         log_description_update(db, keep, old_desc, keep.description, source=SOURCE, batch_source=batch)
     for edge_id, side in undo["edges_repointed"]:
         edge = db.get(CodexEdge, uuid.UUID(edge_id))

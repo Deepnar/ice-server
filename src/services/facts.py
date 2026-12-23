@@ -50,8 +50,9 @@ def _correction(db: Session, fact: CodexFact):
             .order_by(CodexFact.created_at.desc()).first())
 
 
-def list_facts(db: Session, search: str = "", chat_id: str = "", state: str = "current", limit: int = 50, offset: int = 0) -> dict:
-    """Newest first. *search* keeps the facts holding all these words, half-typed ones too; *chat_id*, those from one chat."""
+def list_facts(db: Session, search: str = "", chat_id: str = "", state: str = "current", limit: int = 50, offset: int = 0,
+               entity_id: str = "") -> dict:
+    """Newest first. *search* keeps the facts holding all these words, half-typed ones too; *chat_id*, those from one chat; *entity_id*, about one thing."""
     if state not in STATES:
         raise ValidationError(f"state is one of: {', '.join(STATES)}")
     query = db.query(CodexFact).filter(STATES[state], store.has_source())
@@ -61,6 +62,12 @@ def list_facts(db: Session, search: str = "", chat_id: str = "", state: str = "c
         except ValueError as exc:
             raise ValidationError("not a chat id") from exc
         query = query.filter(CodexFact.id.in_(db.query(CodexFactSource.fact_id).filter_by(conversation_id=chat)))
+    if entity_id:
+        try:
+            entity = uuid.UUID(str(entity_id))
+        except ValueError as exc:
+            raise ValidationError("not an entity id") from exc
+        query = query.filter(CodexFact.id.in_(db.query(CodexFactEntity.fact_id).filter_by(entity_id=entity)))
     for word in search.split():
         query = query.filter(CodexFact.text.icontains(word, autoescape=True))
     total = query.with_entities(func.count(CodexFact.id)).scalar()
