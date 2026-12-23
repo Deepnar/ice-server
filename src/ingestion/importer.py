@@ -213,7 +213,7 @@ def import_conversations(db, runtime, source: Iterable, policy: str = "hybrid",
         first_ts = pairs[0][0]["ts"] or now
         if db.get(Conversation, conv_id) is None:
             db.add(Conversation(id=conv_id, created_at=conv.created_at or first_ts,
-                                memory_scope_type="auto"))
+                                title=conv.title[:200] or None, memory_scope_type="auto"))
             db.flush()
 
         ts_prov = "synthetic_raw_import" if conv.ts_synthetic else "original"
@@ -445,8 +445,7 @@ def _build_source(path: str, fmt: str):
         convs = slice_raw_file(path)
     else:
         _fmt, convs = formats.normalize_file(path, fmt)
-    total = sum(len(c.turns) for c in convs)
-    return convs, total
+    return convs, sum(len(_merge_and_pair(c.turns)[0]) for c in convs)      # exchanges, as the engine counts them
 
 
 def _enqueue_next_slice(run_id, seq: int) -> None:

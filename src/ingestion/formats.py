@@ -1,6 +1,6 @@
 """F10 D2: format adapters — provider exports → NormalizedConversation.
 
-Four supported shapes (spec rev 4–7), each a pure function unit-tested
+Supported shapes (spec rev 4–7), each a pure function unit-tested
 against committed synthetic fixtures (`tests/fixtures/ingestion/`):
 
   * ChatGPT ``conversations.json`` — array of conversations with a
@@ -19,6 +19,8 @@ against committed synthetic fixtures (`tests/fixtures/ingestion/`):
     "title"]}`` object per line; lines group by ``conversation`` when
     present, else the file is one conversation. The documented escape
     hatch for anything else.
+  * Gemini, from Google Takeout: ``src/ingestion/gemini.py``.
+  * The zip a provider sends: every chat file in it, whatever it is called.
 
 Timestamps are parsed to aware-UTC datetimes. Conversations with missing/
 garbage timestamps get a per-conversation monotonic synthesis from whatever
@@ -28,15 +30,19 @@ anchors exist (flagged ``ts_synthesized`` for the report — T-honesty).
 import hashlib
 import json
 import os
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import structlog
 
+from src.api.config import settings
+from src.ingestion import gemini
+
 logger = structlog.get_logger("ice.ingestion.formats")
 
-SUPPORTED_FORMATS = ("chatgpt", "claude", "deepseek", "jsonl", "raw")
+SUPPORTED_FORMATS = ("chatgpt", "claude", "deepseek", "gemini", "jsonl", "raw", "zip")
 
 # Claude's fixed root parent uuid (messages whose parent is unknown also
 # terminate the walk, so this is an optimization, not a load-bearing value).
@@ -54,7 +60,7 @@ class NormalizedTurn:
 
 @dataclass
 class NormalizedConversation:
-    provider: str                  # chatgpt | claude | deepseek | jsonl | raw
+    provider: str                  # chatgpt | claude | deepseek | gemini | jsonl | raw
     source_id: str                 # provider's conversation id (or derived)
     title: str
     turns: list = field(default_factory=list)   # [NormalizedTurn]
@@ -427,35 +433,11 @@ def parse_jsonl(lines, default_title: str = "Imported log") -> list:
 
 # ── Detection + file entry ──────────────────────────────────────────────────
 
-def detect_format(path: str) -> str:
-    """Sniff the export shape. Unknown structure → ValueError naming the
-    supported shapes (spec D2); ``.txt``/non-JSON text routes to F14's raw
-    slicer."""
-    lower = path.lower()
-    if lower.endswith(".jsonl"):
-        return "jsonl"
-    if lower.endswith(".txt"):
-        return "raw"
-    try:
-        with open(path, encoding="utf-8") as fh:
-            head = fh.read(1)
-            fh.seek(0)
-            if head not in ("[", "{"):
-                # First non-JSON byte: JSONL if the first line parses, else raw.
-                first = fh.readline().strip()
-                try:
-                    obj = json.loads(first)
-                    if isinstance(obj, dict) and "role" in obj:
-                        return "jsonl"
-                except json.JSONDecodeError:
-                    pass
-                return "raw"
-            data = json.load(fh)
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ValueError(f"cannot read export file {path}: {exc}")
-    except json.JSONDecodeError:
-        return "raw"
+class NotAnExport(ValueError):
+    """Readable, but none of the shapes ICE knows."""
 
+
+def _shape(data) -> str:
     items = data if isinstance(data, list) else [data]
     if items and isinstance(items[0], dict):
         first = items[0]
@@ -465,35 +447,107 @@ def detect_format(path: str) -> str:
             return "chatgpt"
         if "mapping" in first and "inserted_at" in first:
             return "deepseek"
-    raise ValueError(
-        "unrecognized export structure — supported shapes: ChatGPT "
-        "conversations.json (mapping + current_node), Claude export "
-        "(chat_messages), DeepSeek export (mapping + inserted_at), generic "
-        "JSONL ({role, content, timestamp} per line), raw .txt dump")
+        if gemini.is_list(data):
+            return "gemini"
+    raise NotAnExport(
+        "No chats ICE can read were found in this file. It reads the exports of ChatGPT, Claude, DeepSeek and Gemini (Google Takeout, My Activity), "
+        "as the zip they send or the file in it, a .jsonl with one {role, content, timestamp} per line, and a .txt of a copied chat.")
 
 
-_PARSERS = {
-    "chatgpt": parse_chatgpt,
-    "claude": parse_claude,
-    "deepseek": parse_deepseek,
-}
+def _first_line_is_a_message(line: str) -> bool:
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(obj, dict) and ("role" in obj or "prompt" in obj)
+
+
+def _read(name: str, text: str) -> tuple:
+    """(format, what its parser takes) for one file's text."""
+    lower = name.lower()
+    if lower.endswith(".jsonl"):
+        return "jsonl", text.splitlines()
+    if lower.endswith(".txt"):
+        return "raw", None
+    if lower.endswith((".html", ".htm")):
+        if gemini.is_page(text):
+            return "gemini", text
+        _shape({})
+    if text[:1] in ("[", "{"):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            pass
+        else:
+            return _shape(data), data
+    if _first_line_is_a_message(text.partition("\n")[0].strip()):
+        return "jsonl", text.splitlines()
+    return "raw", None
+
+
+def _parse(fmt: str, data, name: str) -> list:
+    if fmt == "raw":
+        return []
+    if fmt == "jsonl":
+        return parse_jsonl(data, default_title=os.path.basename(name))
+    if fmt == "gemini":
+        return gemini.parse(data)
+    return {"chatgpt": parse_chatgpt, "claude": parse_claude, "deepseek": parse_deepseek}[fmt](data if isinstance(data, list) else [data])
+
+
+def _read_zip(path: str) -> list:
+    """The chats of every file in it that holds chats: ChatGPT splits them over several, and all providers put other files beside them."""
+    room, found, seen = settings.import_unpacked_max_mb * 1_000_000, [], set()
+    with zipfile.ZipFile(path) as packed:
+        for info in sorted(packed.infolist(), key=lambda i: i.filename):
+            if info.is_dir() or not info.filename.lower().endswith((".json", ".jsonl", ".html", ".htm")):
+                continue
+            with packed.open(info) as file:         # the size a zip states can be false: count what comes out
+                content = file.read(room + 1)
+            room -= len(content)
+            if room < 0:
+                raise ValueError(f"Unpacked, this export is larger than {settings.import_unpacked_max_mb} MB (import_unpacked_max_mb).")
+            try:
+                fmt, data = _read(info.filename, content.decode("utf-8-sig"))
+                chats = _parse(fmt, data, info.filename)
+            except (NotAnExport, UnicodeDecodeError):
+                continue
+            for chat in chats:                      # some exports hold the same chats twice, whole and in parts
+                if (key := (chat.provider, chat.source_id)) not in seen:
+                    seen.add(key)
+                    found.append(chat)
+    if not found:
+        _shape({})
+    return found
+
+
+def detect_format(path: str) -> str:
+    """Sniff the export shape. Unknown structure → ValueError naming the supported shapes (spec D2); ``.txt``/non-JSON text routes to F14's
+    raw slicer."""
+    if zipfile.is_zipfile(path):
+        return "zip"
+    return _read(path, _text(path))[0]
+
+
+def _text(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            return fh.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"cannot read export file {path}: {exc}")
 
 
 def normalize_file(path: str, fmt: Optional[str] = None):
     """(format, [NormalizedConversation]) for an export file. ``raw`` is
     routed by the caller to the F14 slicer (it needs the bg model)."""
-    fmt = fmt or detect_format(path)
-    if fmt not in SUPPORTED_FORMATS:
-        raise ValueError(f"unknown format '{fmt}' — supported: "
-                         f"{', '.join(SUPPORTED_FORMATS)}")
+    if fmt is not None and fmt not in SUPPORTED_FORMATS:
+        raise ValueError(f"unknown format '{fmt}' — supported: {', '.join(SUPPORTED_FORMATS)}")
+    if fmt == "zip" or (fmt is None and zipfile.is_zipfile(path)):
+        return "zip", _read_zip(path)
     if fmt == "raw":
         return fmt, []
     if fmt == "jsonl":
-        with open(path, encoding="utf-8") as fh:
-            convs = parse_jsonl(fh, default_title=os.path.basename(path))
-        return fmt, convs
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    if not isinstance(data, list):
-        data = [data]
-    return fmt, _PARSERS[fmt](data)
+        with open(path, encoding="utf-8-sig") as fh:
+            return fmt, parse_jsonl(fh, default_title=os.path.basename(path))
+    found, data = _read(path, _text(path))
+    return found, _parse(found, data, path)

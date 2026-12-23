@@ -539,6 +539,7 @@ class Settings(BaseSettings):
     # Import decay policy windows (F10).
     import_immune_window_days: int = 14
     import_recent_days: int = 30
+    import_unpacked_max_mb: int = 2000      # what a sent zip may hold
     import_seconds_per_turn: float = 6.0
     import_stale_run_seconds: float = 600.0
     import_slice_budget_seconds: float = 600.0

@@ -12,6 +12,7 @@ dry-run / test).
 
 import os
 import uuid
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -75,15 +76,17 @@ def start_import(db: Session, source_path: str, policy: str = "hybrid",
     if not source_path or not os.path.exists(source_path):
         raise NotFoundError(f"import source not found: {source_path}")
 
-    fmt = formats.detect_format(source_path)
-
     # Parse/slice to count work + estimate cost (also the dry-run payload).
-    source, total_turns = importer._build_source(source_path, fmt)
+    try:
+        fmt = formats.detect_format(source_path)
+        source, total_turns = importer._build_source(source_path, fmt)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from None
     convs = list(source)
     total_convs = len(convs)
     est = importer.estimate_seconds(total_turns)
     preview = {
-        "source_format": fmt, "policy": policy,
+        "source_format": fmt, "from": dict(Counter(c.provider for c in convs)), "policy": policy,
         "total_conversations": total_convs, "total_turns": total_turns,
         "estimate_seconds": round(est), "estimate_human": _human(est),
         "note": ("Background-model extraction runs per turn — keep the machine "
