@@ -446,3 +446,31 @@ def test_scores_return_to_the_pair_they_belong_to(monkeypatch):
         preprocess=lambda batch, **kw: {"input_ids": SimpleNamespace(shape=(1, len(batch[0][1])))}))
     monkeypatch.setattr(module, "_score_batch", lambda batch, device: [float(unit.size) for unit in batch])
     assert module.score_pairs([("q", "x" * n) for n in (5, 900, 40, 3000)]) == [5., 900., 40., 3000.]
+
+
+def test_a_full_card_splits_the_batch_and_keeps_every_score(monkeypatch):
+    """The card has room for two texts at a time: every text is still scored, in the order given."""
+    import torch
+    import src.retrieval.reranker as module
+    tried = []
+
+    def score(batch, device):
+        tried.append(len(batch))
+        if len(batch) > 2:
+            raise torch.cuda.OutOfMemoryError("full")
+        return [float(unit.size) for unit in batch]
+    monkeypatch.setattr(module, "_score_batch", score)
+    batch = [module._Unit(n, None, None, i) for i, n in enumerate((9, 8, 7, 6, 5))]
+    assert module._score_or_split(batch, "cuda") == [9., 8., 7., 6., 5.]
+    assert tried == [5, 2, 3, 1, 2]
+
+
+def test_a_text_that_does_not_fit_alone_still_fails_visibly(monkeypatch):
+    import torch
+    import src.retrieval.reranker as module
+
+    def score(batch, device):
+        raise torch.cuda.OutOfMemoryError("full")
+    monkeypatch.setattr(module, "_score_batch", score)
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        module._score_or_split([module._Unit(9, None, None, 0), module._Unit(8, None, None, 1)], "cuda")

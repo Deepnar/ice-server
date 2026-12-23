@@ -112,7 +112,7 @@ def score_pairs(pairs):
                 logger.info("retrieval_rerank_pair_windowed", windows=len(windows))
                 units.extend(prepared(window, index) for window in windows)
             for batch in _batches(units, settings.retrieval_rerank_batch_size * limit):
-                for unit, value in zip(batch, _score_batch(batch, device), strict=True):
+                for unit, value in zip(batch, _score_or_split(batch, device), strict=True):
                     known = scores[unit.owner]
                     scores[unit.owner] = value if known is None else max(known, value)
             return scores
@@ -147,6 +147,26 @@ def _batches(units, room):
         batch.append(unit)
     if batch:
         yield batch
+
+
+def _score_or_split(batch, device):
+    """The batch's scores; when the card has no room for it, the same texts in two halves.
+
+    Another program can take the card's memory at any moment. Giving up at once left the whole question in its search
+    order (2026-12-08: 50 of 1,619 questions in one evaluation); each text is scored alone, so a smaller batch asks the same.
+    """
+    import torch
+
+    try:
+        return _score_batch(batch, device)
+    except torch.cuda.OutOfMemoryError:
+        if len(batch) == 1:
+            raise
+    # Outside the handler: the exception holds on to the tensors of the pass that failed.
+    torch.cuda.empty_cache()
+    logger.warning("retrieval_rerank_batch_split", reason="OutOfMemoryError", texts=len(batch))
+    half = len(batch) // 2
+    return _score_or_split(batch[:half], device) + _score_or_split(batch[half:], device)
 
 
 def _score_batch(batch, device):

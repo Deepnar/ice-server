@@ -897,7 +897,8 @@ caps and provenance collapse, both normal and wide-net retrieval run
 `retrieval/reranker.py`. Its bounded pool nominates the highest fused candidate
 of each source family, then fills original fusion order up to64. A small cap
 keeps fusion-priority nominees; this grants scoring opportunity, not final
-source-type quotas. Method and available/pool family counts are logged. It
+source-type quotas. Method and available/pool family counts are logged. A batch the card
+has no room for is split in two and tried again (WARNING `retrieval_rerank_batch_split`). It
 scores those candidates and each eligible rendered
 alternative using the pinned local Qwen3-Reranker-0.6B. It reads in two steps: how a candidate begins and
 its `retrieval_rerank_pieces` (3) nearest pieces, wherever that at least halves the text, then the best
