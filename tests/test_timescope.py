@@ -57,6 +57,8 @@ from src.retrieval.timescope import (
     to_scope_dict,
 )
 
+settings.memory_fading_enabled = True      # these check the fading machinery, off by default since 2026-12-23
+
 _passed = 0
 _failed = 0
 

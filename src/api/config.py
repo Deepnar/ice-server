@@ -667,6 +667,12 @@ class Settings(BaseSettings):
     # 86400 / cadence or the daily target below is not the decay that actually
     # happens, so a knob that could disagree with the cadence has no correct
     # value — it only has a wrong one that looks configured.
+    #
+    # Off since 2026-12-23 (R3 step 3): with fading, ICE found fewer of the exchanges an answer needs, 3.0 points fewer
+    # in all it shows and 7.0 in the first 2,000 tokens (240 questions, six histories of 3 to 12 months). A lift for
+    # memories that were used added nothing over no fading. Off, every exchange stays at full strength, none is
+    # archived, and one faded earlier gets its strength back at the next run of the job.
+    memory_fading_enabled: bool = False
     decay_daily_unaccessed: float = 0.95
     decay_daily_accessed: float = 0.98
     decay_daily_creative: float = 0.99

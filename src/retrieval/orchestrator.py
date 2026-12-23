@@ -2259,6 +2259,8 @@ class HybridRetrievalOrchestrator:
         yet during that pass), so probation starts exactly at 0.12."""
         if not settings.retrieval_strengthen_writes or not self._cold_hits:
             return
+        # With fading off there is no probation to serve: it comes back like every other exchange.
+        strength = settings.timescope_probation_score if settings.memory_fading_enabled else 1.0
         seen = set()
         for f in final:
             if f.source_batch_id in seen:
@@ -2321,7 +2323,7 @@ class HybridRetrievalOrchestrator:
                     "raw": row.raw_text, "summary": row.summary_text,
                     "source_spans": getattr(row, "source_spans", None),
                     "ts_provenance": getattr(row, "ts_provenance", None) or "unknown",
-                    "emb": emb, "score": settings.timescope_probation_score,
+                    "emb": emb, "score": strength,
                     "priv": row.is_private,
                     "ikey": getattr(row, "idempotency_key", None) or f"cold-resurrect-{row.id}",
                 })
@@ -2344,7 +2346,7 @@ class HybridRetrievalOrchestrator:
                     self.db.execute(text("DELETE FROM cold_storage WHERE id = :id"),
                                     {"id": row.id})
                     logger.info("cold_resurrected", episodic_id=str(row.id),
-                                decay_score=settings.timescope_probation_score)
+                                decay_score=strength)
                 self.db.commit()
             except Exception as err:
                 self._leg_degraded(f"cold.resurrect[{row.id}]", err)

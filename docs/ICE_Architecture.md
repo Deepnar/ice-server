@@ -613,6 +613,12 @@ with trace/evaluation bytes intact. Model/source/writer/read callbacks are uncha
 final1185 smoke/dynamics checks pass. These mechanism controls do not qualify
 answer or retention quality. The completed development producer remains unchanged.
 
+**Fading is off by default (R3 step 3, 2026-12-23; `memory_fading_enabled=False`).** Tested on 240 questions from six
+histories of 3 to 12 months: with fading ICE found 3.0 points fewer of the exchanges an answer needs (95% CI 1.0 to 5.4),
+7.0 fewer in the first 2,000 tokens (4.0 to 10.3). Lifting memories that were used added nothing over no fading. Off, the
+job restores any faded or archived exchange to full strength and moves nothing to cold storage; imports arrive at full
+strength; uses are still counted. What follows describes it switched on.
+
 **V3 episodic decay** starts strictly after seven days and reads daily targets:
 
 - `decay_daily_unaccessed=0.95`: non-creative originals with no exposure.

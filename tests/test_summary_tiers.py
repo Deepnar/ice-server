@@ -17,6 +17,8 @@ from src.retrieval.orchestrator import HybridRetrievalOrchestrator
 from src.workers import batch_summarizer as batch_worker, conversation_summary as rolling
 from src.workers.decay import apply_decay
 
+settings.memory_fading_enabled = True      # these check the fading machinery, off by default since 2026-12-23
+
 assert os.environ.get('ICE_TEST_DATABASE', '').startswith('ice_test_')
 assert make_url(settings.database_url).database == os.environ['ICE_TEST_DATABASE']
 VEC = [1.] + [0.] * 1023

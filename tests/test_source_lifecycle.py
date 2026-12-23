@@ -20,6 +20,8 @@ from src.memory.source import chat_provenance, source_units
 from src.retrieval.orchestrator import ContextFragment, HybridRetrievalOrchestrator
 from src.workers.decay import apply_decay
 
+settings.memory_fading_enabled = True      # these check the fading machinery, off by default since 2026-12-23
+
 assert (os.environ.get("ICE_TEST_DATABASE", "").startswith("ice_test_")
         and make_url(settings.database_url).database == os.environ["ICE_TEST_DATABASE"]), \
     "Run via tests/support/disposable_database.py; this suite calls global workers."

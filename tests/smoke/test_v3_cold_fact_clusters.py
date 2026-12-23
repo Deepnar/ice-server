@@ -36,6 +36,12 @@ from src.retrieval.timescope import TimeScope
 from src.workers import decay
 from src.workers.decay import apply_decay
 
+
+@pytest.fixture(autouse=True)
+def fading_on(monkeypatch):
+    """These check archiving, cold storage and return on probation, which exist only with fading on."""
+    monkeypatch.setattr(settings, "memory_fading_enabled", True)
+
 VEC = [1.] + [0.] * 1023
 NOW = datetime.now(timezone.utc)
 

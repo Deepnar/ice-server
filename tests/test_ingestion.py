@@ -70,6 +70,8 @@ from src.workers import fact_extractor, procedural_extractor
 from src.workers import post_flight
 from src.workers.decay import apply_decay
 
+settings.memory_fading_enabled = True      # these check the fading machinery, off by default since 2026-12-23
+
 _passed = 0
 _failed = 0
 

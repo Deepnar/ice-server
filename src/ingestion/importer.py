@@ -72,12 +72,14 @@ def compute_decay(policy: str, turn_ts: datetime, now: datetime,
     immunity. Fast-forwarded scores floor at settings.decay_cold_threshold: the importer
     never deletes a row it just created (rev 4); the next natural decay cycle
     takes truly-dead rows cold through the normal machinery.
+
+    With fading off (settings.memory_fading_enabled) every policy is "fresh": there is nothing to be immune from.
     """
     if policy not in POLICIES:
         raise ValueError(f"unknown decay policy '{policy}' — one of {POLICIES}")
     age_days = max(0.0, (now - turn_ts).total_seconds() / 86400.0)
 
-    if policy == "fresh":
+    if policy == "fresh" or not settings.memory_fading_enabled:
         return 1.0, None, False
     if policy == "preserve":
         return 1.0, now + timedelta(days=settings.import_immune_window_days), False

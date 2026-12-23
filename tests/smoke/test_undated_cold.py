@@ -20,6 +20,12 @@ from src.retrieval.timescope import CURRENT, TimeScope, to_scope_dict
 from src.workers.decay import apply_decay
 
 
+@pytest.fixture(autouse=True)
+def fading_on(monkeypatch):
+    """These check archiving, cold storage and return on probation, which exist only with fading on."""
+    monkeypatch.setattr(settings, "memory_fading_enabled", True)
+
+
 VEC = [1.] + [0.] * 1023
 RAW = 'User: My recovery phrase is cobalt harbor.\n\nAssistant: Noted.'
 QUESTION = 'What was my recovery phrase?'

@@ -81,6 +81,15 @@ def apply_decay(cycles: int = 1):
     cycles = max(1, min(int(cycles), settings.runtime_cycles_cap))
     db = SessionLocal()
     try:
+        if not settings.memory_fading_enabled:
+            restored = db.execute(text("""
+                UPDATE episodic_memory SET decay_score = 1.0, is_archived = FALSE
+                WHERE decay_score IS DISTINCT FROM 1.0 OR is_archived
+            """)).rowcount
+            db.commit()
+            if restored:
+                logger.info("fading_off_strength_restored", turns=restored)
+            return
         now = datetime.now(timezone.utc)
         cutoff = now - timedelta(days=7)
 
