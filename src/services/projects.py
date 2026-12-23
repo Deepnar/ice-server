@@ -297,6 +297,7 @@ def task_list(db: Session, ref, status: Optional[str] = None) -> list[dict]:
     return [
         {"task_id": str(t.id), "title": t.title, "status": t.status,
          "commits": len(t.commit_hashes or []),
+         "created_at": t.created_at.isoformat(),
          "updated_at": t.updated_at.isoformat() if t.updated_at else None}
         for t in q.order_by(ProjectTask.updated_at.desc()).all()
     ]
@@ -366,6 +367,16 @@ def decision_add(db: Session, ref, decision: str, rationale: str = "",
     }, _embed(text_), None, origin="manual")
     out["type"] = decision_type
     return out
+
+
+def decision_keep(db: Session, ref, decision_id: str) -> dict:
+    """Put a decision that a later one replaced back in use: both hold."""
+    row = db.query(Decision).filter_by(id=uuid.UUID(str(decision_id)), project_id=resolve_project(db, ref).id).first()
+    if row is None:
+        raise NotFoundError(f"Decision not found: {decision_id}")
+    row.valid_until, row.superseded_by = None, None
+    db.commit()
+    return {"id": str(row.id), "decision": row.decision}
 
 
 # ── Session-start block (E4 D6) ─────────────────────────────────────────────

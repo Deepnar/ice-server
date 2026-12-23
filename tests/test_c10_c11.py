@@ -113,7 +113,7 @@ db = SessionLocal()
 import src.api.core as core_mod
 import src.retrieval.orchestrator as orch_mod
 import src.workers.runtime as runtime_mod
-from src.api.chat_commands import _PENDING_DELETES, try_handle
+from src.api.chat_commands import _WAITING, try_handle
 from src.services import conversations as conversations_svc
 from src.services import graph as graph_svc
 from src.services import review as review_svc
@@ -404,7 +404,7 @@ try:
           and m["procedural_deactivated"] == 1
           and m["review_items_staled"] == 1)
     check("manifest carries the G25 logs caveat",
-          "Logs are NOT touched" in m["logs_caveat"])
+          "Log files are not touched" in m["logs_caveat"])
 
     # ═══ 4) T4 timeline: deletion is not evolution ════════════════════════
     print("\n── C10: timeline exclusion ──")
@@ -450,11 +450,11 @@ try:
     # pending_items slot may already sit past the G14 cap (legacy content),
     # in which case the append is truncated away and the confirmation says
     # so — assert content-or-warning, never live-data-dependent content.
-    r = try_handle(db, None, conv_C_row, f"/remember check the {MARK} rig", {})
+    r = try_handle(db, None, conv_C_row, f"/remember check the {MARK} rig in pending_items", {})
     slot_row = db.query(MemorySlot).filter_by(
         slot_name="pending_items", scope_tier="global",
         project_id=None, conversation_id=None).first()
-    check("/remember writes global pending_items (or reports the cap)",
+    check("/remember in <name> writes that note (or reports the cap)",
           r["handled"] and slot_row is not None
           and "global · pending_items" in r["text"]
           and (f"{MARK} rig" in (slot_row.content or "")
@@ -521,7 +521,7 @@ try:
                     (forget_item.item_content.get("facts", [])
                      if forget_item else [])}
     check("/forget queues, never applies",
-          forget_item is not None and "queued" in r["text"].lower()
+          forget_item is not None and r["outcome"] == "asked" and r["ask"]["options"]
           and db.query(EpisodicMemory).filter_by(id=t_forget_id).count() == 1)
     check("/forget lists matching turns + facts",
           str(t_forget_id) in listed_turns and str(fact_W_id) in listed_facts)
@@ -559,17 +559,18 @@ try:
 
     # 9) /delete-conversation two-step confirm
     print("\n── C11: /delete-conversation ──")
-    r = try_handle(db, None, conv_C_row, "/delete-conversation confirm", {})
+    _WAITING.clear()
+    r = try_handle(db, None, conv_C_row, "/yes", {})
     check("bare confirm with nothing pending refused",
-          "Nothing pending" in r["text"]
+          "Nothing here waits" in r["text"]
           and db.query(Conversation).filter_by(id=conv_C_id).count() == 1)
     r = try_handle(db, None, conv_C_row, "/delete-conversation", {})
     check("first step renders the dry-run manifest",
-          "DRY RUN" in r["text"] and "Logs are NOT touched" in r["text"]
+          "Nothing is deleted yet" in r["text"] and "Log files are not touched" in r["text"]
           and db.query(Conversation).filter_by(id=conv_C_id).count() == 1)
-    r = try_handle(db, None, conv_C_row, "/delete-conversation confirm", {})
+    r = try_handle(db, None, conv_C_row, "/yes", {})
     check("confirm within TTL deletes",
-          "Conversation deleted" in r["text"]
+          "Chat deleted" in r["text"]
           and db.query(Conversation).filter_by(id=conv_C_id).count() == 0)
     db.expire_all()
     forget_item_row = db.query(ReviewQueue).filter_by(
@@ -583,15 +584,15 @@ try:
     conv_C_shim = types.SimpleNamespace(id=conv_C_id, project_id=None,
                                         cluster_ids=None,
                                         included_conversation_ids=None)
-    r = try_handle(db, None, conv_C_shim, "/delete-conversation confirm", {})
+    r = try_handle(db, None, conv_C_shim, "/yes", {})
     check("double confirm is an idempotent refusal",
-          "Nothing pending" in r["text"])
+          "Nothing here waits" in r["text"])
 
 finally:
     db.rollback()
     core_mod._active_core = _orig_active_core
     runtime_mod._active_runtime = _orig_active_runtime
-    _PENDING_DELETES.clear()
+    _WAITING.clear()
     try:
         # restore/clean the live global pending_items slot
         live_slot = db.query(MemorySlot).filter_by(

@@ -50,7 +50,7 @@ def _subjects(db: Session, values) -> list[uuid.UUID]:
     return ids
 
 
-def _find(db: Session, chat_id: str, make: bool = False) -> Conversation:
+def find(db: Session, chat_id: str, make: bool = False) -> Conversation:
     wanted = _ids([chat_id], "chat")[0]
     conv = db.query(Conversation).filter_by(id=wanted, kind="chat").first()
     if conv is None and make and db.get(Conversation, wanted) is None:
@@ -69,7 +69,7 @@ def new_chat_scope() -> str:
 
 def get(db: Session, chat_id: str) -> dict:
     """What it may use, by name, and how many other chats that comes to now. What was deleted since is left out."""
-    conv = _find(db, chat_id)
+    conv = find(db, chat_id)
     names = dict(db.query(Conversation.id, Conversation.title).filter(
         Conversation.id.in_([*(conv.included_conversation_ids or []), *(conv.excluded_conversation_ids or [])])).all())
     about = dict(db.query(ContextCluster.id, ContextCluster.name).filter(
@@ -97,7 +97,7 @@ def _reach(db: Session, conv: Conversation) -> int:
 def choose(db: Session, chat_id: str, *, use: str | None = None, project: str | None = None, chats=None, subjects=None,
            leave_out_chats=None, leave_out_subjects=None, used_elsewhere: bool | None = None) -> dict:
     """Only what is given changes. A chat that does not exist yet is made, so the choice can come before the first message."""
-    conv = _find(db, chat_id, make=True)
+    conv = find(db, chat_id, make=True)
     if use is not None and use not in USES:
         raise ValidationError(f"uses is one of: {', '.join(USES)}")
     if project is None:

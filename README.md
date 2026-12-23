@@ -86,6 +86,7 @@ ICE answers only to this computer. There is no sign-in yet, so do not open its p
 | `GET /v1/models` | `ice-proxy` lets ICE choose; any other name is that model |
 | `GET /chats`, `GET /chats/{id}` | the chats, a search, and one chat's messages with the memories each answer used |
 | `GET /chats/{id}/memory`, `PUT …` | what this chat may remember. `uses`: `everything`, `project` (its project's chats), `chosen` (chats you pick), `this_chat`, `private` (nothing goes in, nothing is learned). Also only some subjects, what to leave out, and whether other chats may use this one |
+| `GET /commands`, `POST /commands` | the commands a person can type (`/remember`, `/tasks`, `/uses` ...), for your app's `/` menu, and running one. A reply may hold a question (`ask`): show it as buttons, and send `/yes` or `/no` |
 | `/providers` | models from other servers: an online service with your own key, or LM Studio, llama.cpp, vLLM or another Ollama at home |
 | `look_in` in a chat request or in `/memory/recall` | chats named for this one message ("@that chat"): only they are searched |
 | `/projects` | a group of chats, with a code folder or without; `kept_apart` closes it to every other chat |

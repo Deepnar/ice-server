@@ -269,7 +269,7 @@ class MaintenanceRuntime:
         self._started_at = datetime.now(timezone.utc)
         self._stopping = False
         self.standby = standby
-        loop = asyncio.get_running_loop()
+        loop = self._loop = asyncio.get_running_loop()
         self._tick_task = loop.create_task(
             self._tick_loop(), name="maintenance-tick")
         if not standby:
@@ -466,9 +466,12 @@ class MaintenanceRuntime:
             waiting = len(self._queue)
         if waiting:
             self._run_now = True
-            task = asyncio.get_running_loop().create_task(self._pump())
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+
+            def begin():
+                task = self._loop.create_task(self._pump())
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+            self._loop.call_soon_threadsafe(begin)          # also asked for from a worker thread (a typed command)
         return waiting
 
     def status(self) -> dict:

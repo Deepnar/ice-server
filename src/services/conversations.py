@@ -56,10 +56,7 @@ logger = structlog.get_logger("ice.services.conversations")
 
 # G25 restated in every manifest so the user-facing claim never overpromises.
 LOGS_CAVEAT = (
-    "Logs are NOT touched: proxy/worker log files may retain excerpts of this "
-    "conversation until rotation or G25 log redaction. Deletion covers the "
-    "memory stores listed in this manifest."
-)
+    "Log files are not touched: they may hold pieces of this chat until newer logs take their place.")
 
 
 def _user_authored_entities(db: Session, entity_ids: list) -> set:

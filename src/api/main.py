@@ -24,7 +24,7 @@ from sqlalchemy.orm import Session
 
 from src.api import client_chat, stopping
 from src.api.answers import collect, only_the_answer, used_memories
-from src.api.chat_commands import command_sse_stream, try_handle
+from src.api.chat_commands import command_sse_stream, is_command, try_handle
 from src.api.config import settings
 from src.api.context_ledger import effective_memory_budget
 from src.api.core import ICECore, create_core
@@ -42,7 +42,7 @@ from src.api.memory_decision import (
 from src.api.memory_preparation import prepare_memory_context
 from src.api.prompt_assembler import bookmarked_turn_texts, memory_text
 from src.api.routers import app as app_router
-from src.api.routers import chats, facts, graph, memory_slots, projects, user_control
+from src.api.routers import chats, commands, facts, graph, memory_slots, projects, user_control
 from src.api.routers import providers as providers_router
 from src.api.routers.adapter import service_errors
 from src.classifier.classifier import PyTorchClassifier
@@ -108,6 +108,7 @@ async def only_this_computer(request: Request, call_next):
 
 app.include_router(app_router.router)
 app.include_router(chats.router)
+app.include_router(commands.router)
 app.include_router(facts.router)
 app.include_router(graph.router)
 app.include_router(memory_slots.router)
@@ -502,14 +503,15 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     # prompt; unknown /x gets a help hint, never silent fallthrough). Handled
     # commands stream a normal SSE completion and skip storage/post-flight
     # entirely — the chat_command journal is the record.
-    if not only_memory and user_message.split("\n", 1)[0].lstrip().startswith("/"):
+    if not only_memory and is_command(user_message):
         cmd_result = await asyncio.to_thread(
             try_handle, db,
             core.runtime if core is not None else None,
             conv_row, user_message, scope,
         )
         if cmd_result is not None:
-            return await respond(command_sse_stream(cmd_result["text"]), "ice-commands", streamed, conversation_id)
+            told = sse_event("command", {k: cmd_result[k] for k in ("command", "outcome", "ask", "opens")})
+            return await respond([told, *command_sse_stream(cmd_result["text"])], "ice-commands", streamed, conversation_id, with_events)
 
     # CL7: classifier will fetch & truncate the last 3 turns internally
     result = await asyncio.to_thread(classifier.classify, user_message, conversation_id=str(conversation_id))

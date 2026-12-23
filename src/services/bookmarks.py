@@ -80,16 +80,22 @@ def latest_turn(db: Session, conversation_id: str) -> dict:
     return {"turn_id": str(turn.id)}
 
 
-def store_note(db: Session, text: str, embedding=None) -> EpisodicMemory:
+def notes_chat(project_id=None) -> uuid.UUID:
+    """Where notes are kept: one chat of their own, and one in each project, so that what is said for a project is found there."""
+    return uuid.uuid5(NOTES_CONVERSATION_ID, str(project_id)) if project_id else NOTES_CONVERSATION_ID
+
+
+def store_note(db: Session, text: str, embedding=None, project_id=None) -> EpisodicMemory:
     """*text*, told to ICE by the person outside any chat: a bookmarked, decay-immune, lossless exchange in the
     dedicated notes conversation. The caller commits."""
-    conv = db.query(Conversation).filter_by(id=NOTES_CONVERSATION_ID).first()
+    chat = notes_chat(project_id)
+    conv = db.query(Conversation).filter_by(id=chat).first()
     if not conv:
-        db.add(Conversation(id=NOTES_CONVERSATION_ID, memory_scope_type="auto"))
+        db.add(Conversation(id=chat, memory_scope_type="auto", project_id=project_id, title="Notes" if project_id else None))
         db.flush()
     now = datetime.now(timezone.utc)
     turn = EpisodicMemory(
-        conversation_id=NOTES_CONVERSATION_ID,
+        conversation_id=chat,
         batch_id=uuid.uuid4(),
         timestamp=now,
         topic_tags=[],
@@ -111,15 +117,15 @@ def store_note(db: Session, text: str, embedding=None) -> EpisodicMemory:
     return turn
 
 
-def remember_note(db: Session, text: str, embedder=None) -> dict:
+def remember_note(db: Session, text: str, embedder=None, project_id=None) -> dict:
     """ice_remember's bookmark branch (spec rev 6): keep *text* as a note and enqueue codex extraction — the same
     promotion bookmark_turn performs on chat turns."""
     embedding = None
     if embedder is not None:
         vec = embedder.encode(text, convert_to_tensor=False)
         embedding = vec.tolist() if hasattr(vec, "tolist") else list(vec)
-    turn = store_note(db, text, embedding)
-    out = {"id": str(turn.id), "conversation_id": str(NOTES_CONVERSATION_ID),
+    turn = store_note(db, text, embedding, project_id)
+    out = {"id": str(turn.id), "conversation_id": str(turn.conversation_id),
            "stored": True, "bookmarked": True}   # capture before commit
     batch_id = str(turn.batch_id)
     db.commit()
