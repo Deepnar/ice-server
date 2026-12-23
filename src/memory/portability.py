@@ -36,7 +36,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 logger = structlog.get_logger("ice.memory.portability")
 
 EXPORT_FORMAT = "ice-export-v1"
-EXCLUDED_TABLES = {"maintenance_ledger"}
+EXCLUDED_TABLES = {"maintenance_ledger", "episodic_pieces"}      # pieces are cut again from the exchanges, by the job write_pending_pieces
 
 
 class PortabilityError(RuntimeError):
@@ -65,6 +65,11 @@ def _vector_cols(table) -> set:
     return {c.name for c in table.columns if isinstance(c.type, PgVector)}
 
 
+def _computed_cols(table) -> set:
+    """Columns the database fills in by itself: it refuses to be given them."""
+    return {c.name for c in table.columns if c.computed is not None}
+
+
 def _alembic_head(db) -> str:
     return db.execute(text("SELECT version_num FROM alembic_version")).scalar()
 
@@ -78,7 +83,7 @@ def export_store(db, out_dir, with_vectors: bool = False) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     counts = {}
     for table in _tables():
-        drop_cols = set() if with_vectors else _vector_cols(table)
+        drop_cols = _computed_cols(table) | (set() if with_vectors else _vector_cols(table))
         n = 0
         with open(out / f"{table.name}.jsonl", "w") as fh:
             result = db.execute(
@@ -197,7 +202,7 @@ def import_store(db, in_dir, merge: bool = False, skip_reembed: bool = False,
 
     report: dict = {"tables": {}}
     for table in tables:
-        convs = {c.name: _converter_for(c) for c in table.columns}
+        convs = {c.name: _converter_for(c) for c in table.columns if c.computed is None}
         self_ref = _self_ref_cols(table)
         pk_cols = [c.name for c in table.primary_key.columns]
         backfill: list[dict] = []

@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import text
 
 from src.api.config import settings
-from src.memory.models import Conversation, Document, EpisodicMemory, ReviewQueue
+from src.memory.models import Conversation, Document, EpisodicMemory, EpisodicPiece, ReviewQueue
 from src.services import app_settings, ingestion, uploads
 
 
@@ -120,7 +120,10 @@ def test_every_memory_comes_in_one_file_and_nothing_is_left_on_the_server(app):
     chat = Conversation(title="Trip")
     db.add(chat)
     db.flush()
-    db.add(EpisodicMemory(conversation_id=chat.id, batch_id=uuid.uuid4(), idempotency_key=uuid.uuid4().hex, context_reliance="x", raw_text="User: Lisbon in May\n\nAssistant: Good."))
+    turn = EpisodicMemory(conversation_id=chat.id, batch_id=uuid.uuid4(), idempotency_key=uuid.uuid4().hex, context_reliance="x", raw_text="User: Lisbon in May\n\nAssistant: Good.")
+    db.add(turn)
+    db.flush()
+    db.add(EpisodicPiece(turn_id=turn.id, piece=0, start=0, stop=5, embedding=[1.0] + [0.0] * 1023))      # derived: cut again after an import
     db.commit()
     db.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num varchar)"))        # a store made without the migrations
     db.commit()
