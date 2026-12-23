@@ -21,7 +21,7 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
-from src.api import client_chat
+from src.api import client_chat, stopping
 from src.api.answers import collect, only_the_answer, used_memories
 from src.api.chat_commands import command_sse_stream, try_handle
 from src.api.config import settings
@@ -254,7 +254,8 @@ async def store_turn_async(
     log = logger.bind(correlation_id=correlation_id)
     if generation_state is not None:
         model_used = generation_state.get("model_used", model_used)
-    if generation_state is not None and not generation_state.get("complete"):
+    stopped = generation_state is not None and generation_state.get("stopped")
+    if generation_state is not None and not generation_state.get("complete") and not stopped:
         log.warning("turn_not_stored_incomplete_generation", model=model_used)
         return
 
@@ -295,8 +296,10 @@ async def store_turn_async(
 
     full_assistant_text, sse_stats = _parse_sse_text(full_raw_stream)
     if not full_assistant_text.strip():
-        log.warning("turn_not_stored_empty_generation", model=model_used)
+        log.warning("turn_not_stored_empty_generation", model=model_used, stopped=bool(stopped))
         return
+    if stopped:
+        log.info("stopped_answer_kept", model=model_used, characters=len(full_assistant_text))
 
     # G5: say so, every time. A dropped line means `raw_text` is short by
     # however much the model had already generated, and every triplet, summary
@@ -439,6 +442,7 @@ async def chat_completions(
     # G26: conversation + scope must resolve BEFORE classification —
     # classify() reads conversation_id for its CL7 context prefix.
     conversation_id = (await asyncio.to_thread(client_chat.resolve, db, request.headers, asked)).id
+    stop_asked = stopping.answering(conversation_id)
 
     # ── Scope from conversation metadata ──
     # C6: built by the shared resolver (services/scoping.py), which the MCP
@@ -733,9 +737,9 @@ async def chat_completions(
             try:
                 primary_segment: list[str] = []
                 raw_stream_segments.append(primary_segment)
-                async for chunk in forward(model_to_use, generation_base_url,
-                                           local_ollama, effective_window,
-                                           primary_segment):
+                async for chunk in stopping.until_stopped(
+                        forward(model_to_use, generation_base_url, local_ollama,
+                                effective_window, primary_segment), stop_asked):
                     yield chunk
             except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
                 log.warning("primary_model_timeout", model=model_to_use,
@@ -750,9 +754,9 @@ async def chat_completions(
                     fallback_window = await asyncio.to_thread(
                         serving_window, model_to_use,
                         get_model_context_window(model_to_use))
-                    async for chunk in forward(model_to_use, settings.ollama_base_url,
-                                               True, fallback_window,
-                                               fallback_segment):
+                    async for chunk in stopping.until_stopped(
+                            forward(model_to_use, settings.ollama_base_url, True,
+                                    fallback_window, fallback_segment), stop_asked):
                         yield chunk
                 except Exception as fallback_error:
                     log.error("fallback_streaming_failed", model=model_to_use,
@@ -775,9 +779,16 @@ async def chat_completions(
                 log.error("streaming_failed", model=model_to_use,
                           error_type=type(e).__name__)
                 yield sse_event("degraded", {"reason": "streaming_error"})
+            if stop_asked.is_set() and not generation_state["complete"]:
+                generation_state["stopped"] = True
+                yield "data: [DONE]\n\n"
             if generation_state["complete"]:       # before the app sees the end: its own jobs about this exchange come next
                 client_chat.ended(user_message, _parse_sse_text("\n".join("".join(x) for x in raw_stream_segments))[0])
+        except (asyncio.CancelledError, GeneratorExit):        # the app closed the connection
+            generation_state["stopped"] = not generation_state["complete"]
+            raise
         finally:
+            stopping.finished(conversation_id, stop_asked)
             if core is not None and core.runtime is not None:
                 core.runtime.generation_finished()
 
