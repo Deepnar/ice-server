@@ -43,6 +43,7 @@ from src.api.memory_preparation import prepare_memory_context
 from src.api.prompt_assembler import bookmarked_turn_texts, memory_text
 from src.api.routers import app as app_router
 from src.api.routers import chats, facts, graph, memory_slots, projects, user_control
+from src.api.routers.adapter import service_errors
 from src.classifier.classifier import PyTorchClassifier
 from src.memory.conversation_stats import conversation_pressure
 from src.memory.models import Conversation, EpisodicMemory, MemorySlot
@@ -58,6 +59,7 @@ from src.model_registry.registry import (
 )
 from src.model_registry.runtime_probe import log_window_truth, serving_window
 from src.retrieval.timescope import detect_timescope, to_scope_dict
+from src.services import chat_memory
 from src.services.scoping import resolve_retrieval_scope
 
 PAGE = Path(__file__).resolve().parents[1] / "web" / "index.html"
@@ -464,6 +466,11 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         log.info("apps_own_job", stored=False)
         return await pass_through(messages, model_name, streamed)
 
+    look_in = body.get("look_in") or []            # chats the person named for this message
+    if look_in:
+        with service_errors():
+            look_in = chat_memory.readable_chats(db, look_in if isinstance(look_in, list) else [look_in])
+
     # G26: conversation + scope must resolve BEFORE classification —
     # classify() reads conversation_id for its CL7 context prefix.
     conversation_id = (await asyncio.to_thread(client_chat.resolve, db, request.headers, asked)).id
@@ -476,7 +483,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     # there; "auto" resolves to an empty dict → retrieval searches globally,
     # private turns excluded by the legs' is_private = FALSE invariant.
     conv_row = db.query(Conversation).filter_by(id=conversation_id).first()
-    scope = resolve_retrieval_scope(db, conv_row)
+    scope = resolve_retrieval_scope(db, conv_row, look_in)
     is_private_conversation = bool(conv_row and conv_row.memory_scope_type == "none")
 
     # C11: deterministic slash commands — parsed AFTER conversation/scope
@@ -619,6 +626,8 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         timescope_mode=tscope.mode,
         coding_scope=bool(scope.get("project_id")),
     )
+    if look_in:                                    # asked for by name: not the classifier's to refuse
+        mem_decision.retrieve = True
     log.info("memory_decision", retrieve=mem_decision.retrieve, **mem_decision.breakdown)
     # ── Persistent memory + assembly run on EVERY turn ──
     # Memory slots (standing user memory) and bookmarks are user-level context,
@@ -631,6 +640,8 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     memory_slots_list = await asyncio.to_thread(
         lambda: db.query(MemorySlot).filter_by(is_active=True).all()
     )
+    if is_private_conversation:                    # it knows nothing about the person but what is said in it
+        memory_slots_list = [s for s in memory_slots_list if s.scope_tier == "conversation"]
 
     # E4 (D6): coding-scoped conversations get the project session-start
     # block, rendered only when this turn OPENS a sitting (rev 8: the latest
@@ -845,6 +856,7 @@ class ForMessage(BaseModel):
     message: str = Field(min_length=1, pattern=r"\S")
     model: Optional[str] = None                         # the model that will answer, when ICE knows it: it sets how much fits
     memory_tokens: Optional[int] = Field(None, ge=500)  # at most this much, when it is another model
+    look_in: Optional[list[str]] = None                 # chats the person named for this message: only those, and this one, are searched
 
 
 class Finished(BaseModel):
@@ -861,7 +873,8 @@ class _Message:
 
     def __init__(self, asked: ForMessage):
         self.headers = {"X-ICE-Conversation-ID": asked.conversation_id}
-        self.body = {"model": asked.model or get_fallback_model(), "memory_tokens": asked.memory_tokens, "messages": [{"role": "user", "content": asked.message}]}
+        self.body = {"model": asked.model or get_fallback_model(), "memory_tokens": asked.memory_tokens, "look_in": asked.look_in,
+                     "messages": [{"role": "user", "content": asked.message}]}
 
     async def json(self):
         return self.body

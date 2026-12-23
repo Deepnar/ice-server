@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from src.memory.models import Conversation, EpisodicMemory
 from src.memory.source import source_units
+from src.services.chat_memory import uses
 from src.services.errors import NotFoundError, ValidationError
 
 
@@ -31,7 +32,7 @@ def list_chats(db: Session, limit: int = 50, offset: int = 0, search: str = "") 
                                   "e.conversation_id = conversations.id AND e.raw_text ILIKE :w))").bindparams(w=like))
     rows = query.order_by(last.desc()).offset(max(0, offset)).limit(max(1, min(limit, 200))).all()
     return [dict(id=str(c.id), title=c.title, messages=n, last_message_at=at.isoformat() if at else None,
-                 remembers=c.memory_scope_type) for c, n, at in rows]
+                 uses=uses(c)) for c, n, at in rows]
 
 
 def chat_messages(db: Session, chat_id: str, limit: int = 100, before: str = "") -> dict:
@@ -45,7 +46,7 @@ def chat_messages(db: Session, chat_id: str, limit: int = 100, before: str = "")
         query = query.filter(EpisodicMemory.timestamp < mark)
     rows = query.order_by(EpisodicMemory.timestamp.desc()).limit(max(1, min(limit, 500))).all()
     said = lambda row, role: "\n".join(u.text for u in source_units(row) if u.role == role)
-    return dict(id=str(conv.id), title=conv.title, remembers=conv.memory_scope_type,
+    return dict(id=str(conv.id), title=conv.title, uses=uses(conv),
                 messages=[dict(id=str(r.id), at=r.timestamp.isoformat(), user=said(r, "user") or r.raw_text, assistant=said(r, "assistant"),
                                bookmarked=bool(r.is_bookmarked), memories=r.memories_used or []) for r in reversed(rows)])
 

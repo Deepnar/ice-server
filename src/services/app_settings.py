@@ -4,6 +4,8 @@ A change holds at once and after a restart: it is kept with the memories (store_
 used are here, and none that opens ICE to others or can make its memories unreadable.
 """
 import structlog
+from typing import Literal, get_args, get_origin
+
 from pydantic import TypeAdapter
 from pydantic import ValidationError as Invalid
 
@@ -19,6 +21,7 @@ KEY = "app_settings"
 CHANGEABLE = {
     "context_budget_max": ("The most memory an answer may be given, in tokens. More finds more, and answers begin later.", 2_000, 40_000),
     "session_gap_minutes": ("Minutes of silence after which a chat counts as a new sitting.", 5, 1_440),
+    "new_chats_use": ("What a new chat remembers from the others until you choose for that chat: everything, this_chat (only itself), private (nothing, and nothing is learned from it).", None, None),
     "background_hours": ("When ICE may learn from your chats: empty for whenever it is quiet, or hours like 22:00-07:00 Asia/Kolkata.", None, None),
     "foreground_read_timeout_seconds": ("Seconds to wait for the model before trying the fallback model.", 10, 3_600),
     "memory_fading_enabled": ("Old exchanges lose strength and are put away. Off, because ICE found less with it.", None, None),
@@ -36,6 +39,8 @@ def _checked(name: str, value):
     try:
         value = TypeAdapter(kind).validate_python(value, strict=kind is bool)
     except Invalid:
+        if get_origin(kind) is Literal:
+            raise ValidationError(f"{name} is one of: {', '.join(get_args(kind))}.") from None
         raise ValidationError(f"{name} takes a {'yes or no (true, false)' if kind is bool else 'text' if kind is str else 'number'}.") from None
     if name == "background_hours":
         try:
@@ -49,7 +54,9 @@ def _checked(name: str, value):
 
 def describe() -> list[dict]:
     return [{"name": name, "value": getattr(settings, name), "default": _FROM_FILE[name], "about": about,
-             "type": {bool: "boolean", str: "text"}.get(Settings.model_fields[name].annotation, "number"), "lowest": low, "highest": high}
+             "type": "choice" if get_origin(Settings.model_fields[name].annotation) is Literal
+             else {bool: "boolean", str: "text"}.get(Settings.model_fields[name].annotation, "number"), "lowest": low, "highest": high,
+             "choices": list(get_args(Settings.model_fields[name].annotation)) or None}
             for name, (about, low, high) in CHANGEABLE.items()]
 
 

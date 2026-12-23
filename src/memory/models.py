@@ -60,7 +60,7 @@ class Conversation(Base):
     # services/scoping.py and enforced by C6's existing exclusion filter.
     kind = Column(Text, nullable=False, default="chat", server_default="chat")
     title = Column(Text, nullable=True)           # what a chat list shows: the first message, until the person renames it
-    # none | auto | project | manual — the vocabulary is enforced by
+    # none | auto | project | manual | chat | all — the vocabulary is enforced by
     # services.scoping.VALID_SCOPE_TYPES; an unknown string used to be stored
     # verbatim and degrade silently to 'auto' (C6).
     memory_scope_type = Column(Text, nullable=False, default="auto")
@@ -73,6 +73,7 @@ class Conversation(Base):
     included_conversation_ids = Column(ARRAY(UUID(as_uuid=True)), nullable=True)
     excluded_conversation_ids = Column(ARRAY(UUID(as_uuid=True)), nullable=True)
     excluded_cluster_ids = Column(ARRAY(UUID(as_uuid=True)), nullable=True)
+    used_elsewhere = Column(Boolean, nullable=False, default=True, server_default="true")   # false: only this chat uses what is said in it
     # C7 D9 (G8): session-stickiness state, formerly the in-memory
     # SESSION_STATE dict in main.py. The topic-shift overlap check reads the
     # previous turn's tags straight off the latest episodic row — no columns

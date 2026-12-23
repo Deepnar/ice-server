@@ -1045,14 +1045,23 @@ same warm-turn count/approximate token pressure to chat and explicit pulls;
 `/search` passes its conversation ID through this seam. The explicit pull
 continues to orchestrate even when B2 reports `retrieve=false`.
 
-**The vocabulary is closed.** `scoping.VALID_SCOPE_TYPES = (none, auto, project, manual)`, enforced by `set_scope` at every surface (REST, MCP, `/scope`). Before C6 any string was stored verbatim and every unrecognised one retrieved exactly like `auto` — a scope that silently means something else is a privacy surface, not a convenience.
+**The vocabulary is closed.** `scoping.VALID_SCOPE_TYPES = (none, auto, project, manual, chat, all)`, enforced by `set_scope` at every surface (REST, MCP, `/scope`). Before C6 any string was stored verbatim and every unrecognised one retrieved exactly like `auto` — a scope that silently means something else is a privacy surface, not a convenience.
+
+**What a person chooses (`services/chat_memory.py`, `GET/PUT /chats/{id}/memory`, 2026-12-23).** `uses`: everything, project, chosen, this_chat, private; stored as `all` (or `auto` outside a project), `auto`, `manual`, `chat`, `none`. Only what is sent changes; a choice may come before the chat's first message, which makes the chat. `other_chats_now` counts the chats it can use at that moment. A new chat starts as the setting `new_chats_use` says.
+
+- **`look_in`** (chat request, `/memory/recall`): chats named for one message. Scope = this chat and those, replacing every other rule for that message, and the memory decision is not asked. A private chat cannot be named.
+- **Kept apart** (`scoping.kept_apart`): `conversations.used_elsewhere = false` (migration `b7d2f4a96c13`), or a project whose `settings.kept_apart` is true. Taken out of every open or project scope, of pulls that name no chat, and of recent turns; a chat picked by hand is read even so.
+- **Projects without a folder** group chats only: no code map, not polled. `DELETE /projects/{p}` keeps the chats and the folder; tasks, decisions, notes, code map and ICE's own commit hook go.
+- **Subjects** are clusters (`GET /chats/subjects`). Picked by hand they are the whole scope: an exchange not yet sorted no longer comes along. When clusters merge, the choice follows (`rebase_cold_members`).
+- **Private means private:** the person's global notes no longer enter a private chat; only the chat's own do.
 
 **Precedence, most explicit first:**
 
 - **none (incognito, "store private + read nothing")** — the turn is stored with `is_private = TRUE` and the scope carries `{conversation_id, isolated, incognito}`: episodic legs search only the conversation itself (an explicitly conv-scoped query is the *only* door to private rows), codex resolves the A5 `isolated` empty set, and the user-global procedural leg is skipped. Exclusions are moot here — it already reads only itself.
 - **manual (C6)** — the user chose the scope, and that choice **wins over the automatic picker**. A **closed** conversation set: this conversation + `included_conversation_ids`, nothing else. An explicitly chosen cluster set is marked `cluster_ids_explicit`, which stops the orchestrator's `_relevant_cluster_ids` from overwriting it (before C6 it overwrote unconditionally, so a hand-picked set only survived when the automatic picker happened to return nothing — the user's choice was effectively a fallback for the machine's). A *manual* conversation that is also project-attached keeps its `project_id` — the code graph and project conventions are not conversations, and detaching is a separate act — but the project no longer chooses its conversation set.
 - **project attachment (E1/D11)** — the project's conversations' batch set ∪ its code-graph allowance.
-- **project** — this conversation alone (+ optional cluster scope), codex per-conversation via A5.
+- **chat** — this conversation alone, also in a project (+ its enabled documents). `project` on an unattached conversation, its old name, is the same.
+- **all** — as `auto`, also in a project, whose notes, limits and code still come along.
 - **auto** — global retrieval, but the episodic legs carry an `is_private = FALSE` visibility invariant so incognito turns are never surfaced.
 
 **Exclusion — "keep this memory, stop retrieving it" (C6).** The middle ground that never existed between C6's add-to-scope and C10's delete-forever: an abandoned project you may return to should stop surfacing without being destroyed. Three `ARRAY(UUID)` columns on `conversations` (`included_conversation_ids`, `excluded_conversation_ids`, `excluded_cluster_ids`; migration `a1f6b8d94c22`), honored in **every** scope mode so an exclusion carries no hidden precondition. Two mechanisms, because one cannot cover both cases:

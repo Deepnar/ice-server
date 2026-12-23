@@ -316,8 +316,8 @@ def ice_control(action: str, conversation_id: Optional[str] = None,
                 model: Optional[str] = None, project: Optional[str] = None,
                 data: Optional[dict] = None):
     """ICE control plane. action="scope_get"/"scope_set" → a conversation's
-    memory scope (scope_set: conversation_id + memory_scope_type auto|project|
-    none|manual [+ cluster_ids, + project slug to attach / "" to detach];
+    memory scope (scope_set: conversation_id + memory_scope_type auto|all|project|
+    chat|none|manual [+ cluster_ids, + project slug to attach / "" to detach];
     C6 id sets go in data: "included_conversation_ids" — the extra
     conversations a *manual* conversation reads (manual means the user's own
     pick wins over ICE's automatic one); "excluded_conversation_ids" /

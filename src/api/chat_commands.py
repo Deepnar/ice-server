@@ -56,7 +56,7 @@ HELP_TEXT = """**ICE chat commands**
 - `/slots [global|project|conversation]` — show persistent memory slots
 - `/bookmark` — bookmark the last stored turn (lossless, decay-immune)
 - `/search <query>` — search memory directly; dated fragments, no LLM
-- `/scope auto|project|none` — set this conversation's memory scope
+- `/scope auto|all|project|chat|none` — set this conversation's memory scope
 - `/forget <text>` — propose forgetting matching memories (applies only after review approval)
 - `/delete-conversation` — preview the deletion manifest; confirm with `/delete-conversation confirm`
 - `/help` — this list"""
@@ -262,8 +262,10 @@ def _cmd_scope(db, conv, args: str):
         "none": "incognito — this conversation stores privately and reads "
                 "only itself",
         "auto": "auto — global memory, private turns excluded",
-        "project": "project — this conversation's own scope"
-                   " (+ its clusters)",
+        "all": "all — everything, also from outside this chat's project",
+        "chat": "chat — only what is said in this chat",
+        "project": "project — the chats of this chat's project"
+                   if conv.project_id else "project — only what is said in this chat: it is in no project",
         "manual": (f"manual — reads only this conversation and the {picked} "
                    f"you picked; your choice overrides ICE's automatic one"
                    if picked else

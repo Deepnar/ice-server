@@ -20,6 +20,7 @@ import structlog
 from src.api.config import settings
 from src.memory.models import ChatKey, Conversation, EpisodicMemory
 from src.memory.source import source_units
+from src.services.chat_memory import new_chat_scope
 
 logger = structlog.get_logger("ice.api.client_chat")
 
@@ -99,7 +100,7 @@ def resolve(db, headers, request: ChatRequest) -> Conversation:
     chat_id = named(headers)
     conv = db.query(Conversation).filter_by(id=chat_id).first() if chat_id else _recognised(db, request)
     if conv is None:
-        conv = Conversation(id=chat_id) if chat_id else Conversation()
+        conv = Conversation(id=chat_id or uuid.uuid4(), memory_scope_type=new_chat_scope())
         db.add(conv)
         db.flush()
         if request.before and not chat_id:       # a chat begun elsewhere: remembered from here on

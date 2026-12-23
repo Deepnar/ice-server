@@ -101,6 +101,11 @@ def rebase_cold_members(db, old, new):
           END, cluster_id=CASE WHEN cluster_id=:old THEN :new ELSE cluster_id END
         WHERE :old=ANY(cluster_ids) OR cluster_id=:old
     '''), {'old': old, 'new': new})
+    # A person's choice follows the subject it was made about.
+    for column in ('cluster_ids', 'excluded_cluster_ids'):
+        db.execute(text(f"""
+            UPDATE conversations SET {column}=ARRAY(SELECT DISTINCT CASE WHEN x=:old THEN :new ELSE x END FROM UNNEST({column}) x)
+            WHERE :old=ANY({column})"""), {'old': old, 'new': new})
 
 
 def recurring_entities(turns, extract, *, min_occurrences=2, top_n=15):

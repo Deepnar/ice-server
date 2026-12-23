@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Optional
 
 import structlog
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from src.api.config import settings
-from src.memory.models import Decision, Project, ProjectState, ProjectTask
+from src.memory.models import Conversation, Decision, Project, ProjectState, ProjectTask
 from src.services.errors import NotFoundError, ValidationError
 
 logger = structlog.get_logger("ice.services.projects")
@@ -80,11 +81,12 @@ def install_hook(project: Project) -> dict:
     return {"installed": True, "path": str(hook)}
 
 
-def register_project(db: Session, name: str, root: str,
+def register_project(db: Session, name: str, root: Optional[str] = None,
                      slug: Optional[str] = None,
                      install_git_hook: bool = False,
                      replay_git_log: bool = False) -> dict:
     """Register a repo root and bootstrap it: full E1b parse + E9 facts.
+    Without a root it is a project of chats only (a thesis, a trip).
     Done = the returned report lists entities/edges/facts. git-log replay is
     OPTIONAL and off by default (heavy; F10 fast-forward semantics) — the
     flag is accepted and recorded now, honored when F10's importer lands."""
@@ -92,8 +94,8 @@ def register_project(db: Session, name: str, root: str,
     from src.coding.project_facts import derive_project_facts
     from src.coding.reconciler import _git
 
-    root_path = Path(root).expanduser().resolve()
-    if not root_path.is_dir():
+    root_path = Path(root).expanduser().resolve() if root else None
+    if root_path and not root_path.is_dir():
         raise ValidationError(f"root is not a directory: {root_path}")
     name = name.strip()
     if not name:
@@ -104,10 +106,15 @@ def register_project(db: Session, name: str, root: str,
     if db.query(Project).filter_by(slug=slug).first():
         raise ValidationError(f"project slug already registered: {slug}")
 
-    project = Project(name=name, slug=slug, roots=[str(root_path)],
+    project = Project(name=name, slug=slug, roots=[str(root_path)] if root_path else [],
                       settings={"replay_git_log": bool(replay_git_log)})
     db.add(project)
     db.flush()
+    if root_path is None:
+        db.add(ProjectState(project_id=project.id, updated_at=datetime.now(timezone.utc)))
+        db.commit()
+        logger.info("project_registered", project_id=str(project.id), chats_only=True)
+        return {"status": "registered", "project_id": str(project.id), "name": name, "slug": slug, "root": None}
     state = ProjectState(project_id=project.id,
                          current_branch=_git(root_path, "branch", "--show-current"),
                          last_reconciled_commit=_git(root_path, "rev-parse", "HEAD"),
@@ -137,6 +144,58 @@ def register_project(db: Session, name: str, root: str,
     logger.info("project_registered", **{k: v for k, v in report.items()
                                          if k not in ("graph", "facts")})
     return report
+
+
+def change_project(db: Session, ref, *, name: Optional[str] = None, kept_apart: Optional[bool] = None) -> dict:
+    """Its name, and whether chats outside it may use what is in it."""
+    project = resolve_project(db, ref)
+    if name is not None:
+        name = " ".join(name.split())
+        if not name:
+            raise ValidationError("project name required")
+        if db.query(Project).filter(Project.name == name, Project.id != project.id).first():
+            raise ValidationError(f"project name already registered: {name}")
+        project.name = name
+    if kept_apart is not None:
+        project.settings = {**(project.settings or {}), "kept_apart": kept_apart}
+    db.commit()
+    return project_status(db, project.id)
+
+
+def remove_project(db: Session, ref, dry_run: bool = False) -> dict:
+    """The project goes, with its goal, tasks, decisions, notes and code map. Its chats stay, and so does the folder on disk."""
+    project = resolve_project(db, ref)
+    key = {"p": project.id}
+    counts = {what: db.execute(text(f"SELECT count(*) FROM {table} WHERE project_id = :p"), key).scalar() for what, table in (
+        ("chats_kept", "conversations"), ("tasks", "tasks"), ("decisions", "decisions"), ("notes", "memory_slots"), ("code_and_facts", "codex_entities"))}
+    if dry_run:
+        return {"project": project.name, "dry_run": True, **counts}
+    for root in project.roots or []:
+        _remove_hook(Path(root), project.id)
+    db.execute(text("UPDATE conversations SET project_id = NULL, memory_scope_type = CASE memory_scope_type WHEN 'project' THEN 'auto' ELSE memory_scope_type END "
+                    "WHERE project_id = :p"), key)
+    ours = "(SELECT id FROM codex_entities WHERE project_id = :p)"
+    db.execute(text(f"DELETE FROM codex_edges WHERE source_id IN {ours} OR target_id IN {ours}"), key)
+    db.execute(text(f"DELETE FROM codex_fact_entities WHERE entity_id IN {ours}"), key)
+    db.execute(text(f"DELETE FROM codex_events WHERE entity_id IN {ours}"), key)
+    db.execute(text("UPDATE decisions SET superseded_by = NULL WHERE project_id = :p"), key)
+    db.execute(text("UPDATE project_state SET last_task_id = NULL WHERE project_id = :p"), key)
+    for table in ("codex_entities", "decisions", "tasks", "memory_slots", "project_state"):
+        db.execute(text(f"DELETE FROM {table} WHERE project_id = :p"), key)
+    db.execute(text("DELETE FROM projects WHERE id = :p"), key)
+    db.commit()
+    logger.info("project_removed", project_id=str(key["p"]), **counts)
+    return {"removed": True, **counts}
+
+
+def _remove_hook(root: Path, project_id) -> None:
+    """Take back the commit hook ICE put there, if it is still ICE's and this project's."""
+    git_dir = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=str(root), capture_output=True, text=True) if root.is_dir() else None
+    if git_dir is None or git_dir.returncode != 0:
+        return
+    hook = root / git_dir.stdout.strip() / "hooks" / "post-commit"
+    if hook.exists() and hook.read_text(errors="replace") == HOOK_TEMPLATE.format(marker=HOOK_MARKER, project_id=project_id):
+        hook.unlink()
 
 
 def list_projects(db: Session) -> list[dict]:
@@ -172,6 +231,8 @@ def project_status(db: Session, ref) -> dict:
     return {
         "project_id": str(project.id), "name": project.name,
         "slug": project.slug, "roots": project.roots,
+        "kept_apart": bool((project.settings or {}).get("kept_apart")),
+        "chats": [{"id": str(c.id), "title": c.title} for c in db.query(Conversation.id, Conversation.title).filter_by(project_id=project.id)],
         "unreachable": bool((project.settings or {}).get("unreachable")),
         "goal": state.goal if state else None,
         "current_branch": state.current_branch if state else None,

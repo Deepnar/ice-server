@@ -218,6 +218,8 @@ def poll_projects(db) -> dict:
     the hook's marker file exists or HEAD drifted past the state row."""
     out = {"checked": 0, "reconciled": 0}
     for project in db.query(Project).all():
+        if not project.roots:                      # a project of chats only
+            continue
         out["checked"] += 1
         root = Path(project.roots[0]) if project.roots else None
         state = db.query(ProjectState).filter_by(project_id=project.id).first()

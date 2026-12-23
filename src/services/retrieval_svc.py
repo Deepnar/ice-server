@@ -115,6 +115,10 @@ def context_for(db: Session, task_text: str, scope: Optional[dict] = None,
         else:
             for key, value in resolve_retrieval_scope(db, conv_row).items():
                 scope.setdefault(key, value)
+    elif "conversation_ids" not in scope:
+        from src.services.scoping import resolve_retrieval_scope
+        for key, value in resolve_retrieval_scope(db, None).items():
+            scope.setdefault(key, value)
 
     classifier = _get_classifier()
     result = classifier.classify(task_text, conversation_id=str(own_conv_id)
@@ -212,11 +216,12 @@ def recent_turns(db: Session, conversation_id: Optional[str] = None,
         from src.services.projects import resolve_project
         proj = resolve_project(db, project)
         conv_ids = [c.id for c in db.query(Conversation.id).filter(
-            Conversation.project_id == proj.id).all()]
+            Conversation.project_id == proj.id, Conversation.used_elsewhere.is_(True)).all()]
         q = q.filter(EpisodicMemory.conversation_id.in_(conv_ids),
                      EpisodicMemory.is_private.is_(False))
     else:
-        q = q.filter_by(is_private=False)
+        from src.services.scoping import kept_apart
+        q = q.filter(EpisodicMemory.is_private.is_(False), EpisodicMemory.conversation_id.not_in(kept_apart(db)))
     rows = q.order_by(EpisodicMemory.timestamp.desc()).limit(limit).all()
     return [
         {

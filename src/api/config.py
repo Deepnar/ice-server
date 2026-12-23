@@ -145,6 +145,8 @@ class Settings(BaseSettings):
     # Empty: whenever ICE is quiet. "22:00-07:00 Asia/Kolkata": only then. What a person sends themselves (a document, an import) never waits
     # for the hours; what is learned from a chat does.
     background_hours: str = ""
+    # What a new chat uses until its person chooses otherwise (services/chat_memory.py).
+    new_chats_use: Literal["everything", "this_chat", "private"] = "everything"
     # D6/H5: fine-tune never runs unattended. Enough curated labels + a
     # session end → run only if auto_finetune, else one pending review-queue
     # proposal. G9 collapsed fine_tune.MIN_ROWS_TO_PROMOTE into this — the

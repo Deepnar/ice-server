@@ -115,7 +115,7 @@ def test_explicit_recent_read_uses_same_contract():
     row = turn(summary_coverage=None)
 
     class Query:
-        def filter_by(self, **kwargs):
+        def filter(self, *args):
             return self
 
         def order_by(self, *args):
@@ -127,7 +127,7 @@ def test_explicit_recent_read_uses_same_contract():
         def all(self):
             return [row]
 
-    db = SimpleNamespace(query=lambda *args: Query())
+    db = SimpleNamespace(query=lambda *args: Query(), execute=lambda *args: [])
     assert retrieval_svc.recent_turns(db)[0]["text"] == row.raw_text
 
 

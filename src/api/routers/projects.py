@@ -14,7 +14,12 @@ router = APIRouter(prefix="/projects", tags=["projects"])
 
 class NewProject(BaseModel):
     name: str
-    folder: str          # as the server sees it: a server in Docker sees only the folders shared with it
+    folder: Optional[str] = None     # none: a project of chats only. As the server sees it: a server in Docker sees only the folders shared with it
+
+
+class Changes(BaseModel):
+    name: Optional[str] = None
+    kept_apart: Optional[bool] = None    # true: only the project's own chats use what is in it
 
 
 class Goal(BaseModel):
@@ -53,6 +58,18 @@ def add_project(body: NewProject, db: Session = Depends(get_db)):
 def status(project: str, db: Session = Depends(get_db)):
     with service_errors():
         return projects.project_status(db, project)
+
+
+@router.put("/{project}")
+def change(project: str, body: Changes, db: Session = Depends(get_db)):
+    with service_errors():
+        return projects.change_project(db, project, name=body.name, kept_apart=body.kept_apart)
+
+
+@router.delete("/{project}")
+def remove(project: str, dry_run: bool = False, db: Session = Depends(get_db)):
+    with service_errors():
+        return projects.remove_project(db, project, dry_run)
 
 
 @router.put("/{project}/goal")

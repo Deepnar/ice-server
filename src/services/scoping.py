@@ -25,7 +25,7 @@ from src.services.errors import NotFoundError, ValidationError
 #: typo'd or invented mode was silently retrieved as 'auto'. Rejecting is the
 #: only honest option: a scope that quietly means something else is a privacy
 #: surface, not a convenience.
-VALID_SCOPE_TYPES = ("none", "auto", "project", "manual")
+VALID_SCOPE_TYPES = ("none", "auto", "project", "manual", "chat", "all")
 
 
 def resolve_project_pull_scope(db: Session, project_ref: str) -> dict:
@@ -41,6 +41,7 @@ def resolve_project_pull_scope(db: Session, project_ref: str) -> dict:
         Conversation.project_id == project.id,
         Conversation.kind == "chat",
         Conversation.memory_scope_type != "none",
+        Conversation.used_elsewhere.is_(True),
     ).all()]
     document_ids = [row.conversation_id for row in db.query(
         Document.conversation_id,
@@ -55,6 +56,16 @@ def resolve_project_pull_scope(db: Session, project_ref: str) -> dict:
         "project_id": str(project.id),
         "conversation_ids": sorted({str(cid) for cid in chat_ids + document_ids}),
     }
+
+
+def kept_apart(db: Session, conv: Optional[Conversation] = None) -> set[str]:
+    """What nobody outside may use: chats their person keeps to themselves, and the chats of projects kept apart.
+    *conv* sees itself, and the rest of its own project."""
+    mine = {"me": conv.id if conv else None, "project": conv.project_id if conv else None}
+    return {str(r.id) for r in db.execute(sql_text("""
+        SELECT c.id FROM conversations c LEFT JOIN projects p ON p.id = c.project_id
+        WHERE c.id IS DISTINCT FROM CAST(:me AS uuid) AND (NOT c.used_elsewhere
+              OR (p.settings->>'kept_apart' = 'true' AND p.id IS DISTINCT FROM CAST(:project AS uuid)))"""), mine)}
 
 
 def _uuid_list(values: Optional[List[str]]) -> Optional[List[uuid.UUID]]:
@@ -146,7 +157,7 @@ def get_scope(db: Session, conv_id: str) -> dict:
     }
 
 
-def resolve_retrieval_scope(db: Session, conv: Optional[Conversation]) -> dict:
+def resolve_retrieval_scope(db: Session, conv: Optional[Conversation], look_in: Optional[list] = None) -> dict:
     """C6: the ONE place a conversation row becomes a retrieval scope dict.
 
     Both request paths call this — `chat_completions` and `retrieval_svc.
@@ -164,8 +175,17 @@ def resolve_retrieval_scope(db: Session, conv: Optional[Conversation]) -> dict:
                   conventions are not a conversation, and detaching is a
                   separate act — but it no longer chooses the conversations.
       attached  → the project's conversations (E1/D11).
-      project   → this conversation alone.
+      project   → unattached, the same as chat (its name before 2026-12-23).
+      chat      → this conversation alone, also when attached.
+      all       → unscoped, also when attached; the project's notes and code
+                  still come along.
       auto      → unscoped; the legs' `is_private = FALSE` invariant applies.
+
+    Whatever is unscoped, or scoped to a project, never holds what is
+    `kept_apart`; a chat picked by hand is used even so.
+
+    *look_in* — conversations named for this one message ("@that chat"). It
+    replaces everything above: this conversation and those, nothing else.
 
     Explicitly chosen clusters are marked `cluster_ids_explicit` so the
     orchestrator's automatic picker cannot overwrite them (it did: a hand-
@@ -173,6 +193,13 @@ def resolve_retrieval_scope(db: Session, conv: Optional[Conversation]) -> dict:
     """
     scope: dict = {}
     if conv is None:
+        apart = kept_apart(db)
+        return {"exclude_conversation_ids": sorted(apart)} if apart else scope
+
+    if look_in:
+        scope["conversation_ids"] = [str(i) for i in dict.fromkeys([conv.id, *look_in])]
+        if conv.project_id:
+            scope["project_id"] = str(conv.project_id)
         return scope
 
     if conv.memory_scope_type == "none":
@@ -185,21 +212,19 @@ def resolve_retrieval_scope(db: Session, conv: Optional[Conversation]) -> dict:
         scope["project_id"] = str(conv.project_id)
 
     if conv.memory_scope_type == "manual":
-        picked = [conv.id] + list(conv.included_conversation_ids or [])
-        seen, ordered = set(), []
-        for cid in picked:
-            if cid not in seen:
-                seen.add(cid)
-                ordered.append(str(cid))
-        scope["conversation_ids"] = ordered
-    elif conv.project_id:
+        # One that was made private after it was picked is private from then on.
+        open_now = {r.id for r in db.query(Conversation.id).filter(
+            Conversation.id.in_(conv.included_conversation_ids or []), Conversation.memory_scope_type != "none")}
+        scope["conversation_ids"] = [str(i) for i in dict.fromkeys(
+            [conv.id, *(i for i in conv.included_conversation_ids or [] if i in open_now)])]
+    elif conv.memory_scope_type == "chat" or (conv.memory_scope_type == "project" and not conv.project_id):
+        scope["conversation_ids"] = [str(conv.id)]
+    elif conv.project_id and conv.memory_scope_type != "all":
         proj_convs = db.query(Conversation.id).filter(
             Conversation.project_id == conv.project_id,
             Conversation.memory_scope_type != "none",
         ).all()
         scope["conversation_ids"] = [str(c.id) for c in proj_convs]
-    elif conv.memory_scope_type == "project":
-        scope["conversation_id"] = str(conv.id)
 
     if conv.cluster_ids:
         scope["cluster_ids"] = [str(cid) for cid in conv.cluster_ids]
@@ -208,8 +233,10 @@ def resolve_retrieval_scope(db: Session, conv: Optional[Conversation]) -> dict:
     # Exclusions apply in every mode (user decision 2026-07-28) — an exclusion
     # you set is an exclusion that holds, with no hidden precondition on how
     # this conversation happens to be scoped.
-    if conv.excluded_conversation_ids:
-        excluded = {str(cid) for cid in conv.excluded_conversation_ids}
+    excluded = {str(cid) for cid in conv.excluded_conversation_ids or []}
+    if conv.memory_scope_type not in ("manual", "chat"):
+        excluded |= kept_apart(db, conv)
+    if excluded:
         scope["exclude_conversation_ids"] = sorted(excluded)
         # Subtract from the closed set too, so an excluded conversation cannot
         # be re-admitted by having been picked. Postgres `= ANY('{}')` is

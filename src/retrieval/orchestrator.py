@@ -785,6 +785,12 @@ class HybridRetrievalOrchestrator:
         """
         if not (scope and scope.get("cluster_ids")):
             return ""
+        if scope.get("cluster_ids_explicit"):
+            # Picked by a person: those subjects and nothing else, not also whatever is still unsorted.
+            if membership_column:
+                return f" AND {membership_column} && CAST(:cluster_ids AS uuid[])"
+            return (f" AND EXISTS (SELECT 1 FROM episodic_cluster_links l WHERE l.episodic_id = {id_column}"
+                    " AND l.cluster_id = ANY(:cluster_ids))")
         if membership_column:
             return (f" AND {membership_column} IS NOT NULL AND "
                     f"(cardinality({membership_column}) = 0 OR "
@@ -1277,12 +1283,14 @@ class HybridRetrievalOrchestrator:
             # E1b (D11): an attached project adds the deterministic static-edge
             # batch, and a project scope NEVER falls back to unscoped.
             pid = self._scope_project_id
+            if not restricted:                    # a chat in a project that uses everything
+                return None
             if pid is None and not batch_ids:
                 # G37: a named conversation set that resolves to no batches
                 # reads NOTHING, not everything (first turn of a manually-scoped
                 # conversation; exclusions emptying a closed set). User decision
                 # 2026-08-09: starting fresh should give nothing.
-                return set() if restricted else None
+                return set()
             if pid is not None:
                 from src.coding.code_graph import code_graph_batch_id
                 batch_ids.add(code_graph_batch_id(pid))
