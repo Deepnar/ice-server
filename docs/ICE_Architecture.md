@@ -1611,6 +1611,11 @@ api/main.py constructs FastAPI(title="ICE Proxy", description="Infinite Context 
 | **GET/POST** | /user-control/review-queue, /…/\{item_id\}/approve | human-in-the-loop queue |
 | **POST/GET** | /user-control/import, /user-control/import[/\{id\}] | F10/F14 conversation import (replay): POST {source_path, policy, dry_run} starts a run (or returns the parse-only preview + estimate); GET reports progress (§13) |
 | **POST/GET/PUT/DELETE** | /user-control/documents, /documents/\{id\}, /documents/\{id\}/enabled | C12 documents (§14): POST {path\|blob, conversation_id, kind, dry_run} ingests one (dry_run returns the section count + estimate); GET lists the library with `enabled_here` per conversation; PUT flips the live enable toggle; DELETE routes through C10's cascade |
+| **POST** | /user-control/review-queue/\{item_id\}/refuse | say no to a waiting change (400 when it is not waiting) |
+| **POST** | /chats/\{id\}/stop | end the answer being written (`src/api/stopping.py`); `stopped` is false when there is none |
+| **GET/PUT** | /settings, /settings/\{name\} | the settings an app may change (`src/services/app_settings.py`): a fixed list, each read live, kept in `store_meta` under `app_settings`, loaded by `create_core()`, winning over `.env`; value null puts it back |
+| **POST** | /upload/document, /upload/import | the body is the file, `filename` in the query (`src/services/uploads.py`); kept under `$ICE_DATA/uploads` because the sliced job reads it again, removed with its document, or a day after an import no longer needs it; `upload_max_mb` |
+| **GET** | /export | `memory/portability.export_store` as one zip, no vectors; nothing stays on the server |
 | **GET/POST/PUT/DELETE** | /user-control/model-registry… | registry dump/refresh/edit/delete |
 
 
@@ -1629,6 +1634,8 @@ The SSE event types emitted during a chat completion are classified, retrieval, 
 These events are consumed by the Textual TUI to render a live observability panel, and by any downstream monitoring system that listens on the SSE stream.
 
 ).
+
+**A stopped answer is kept.** Stopping (the address above, or the app closing the connection) ends the read from the model at once, also while it is still reading the prompt, and the exchange is stored with as much of the answer as was written. Until 23 December 2026 it was dropped whole, with what the person had said in it. Nothing is stored when no word had come, or when the model failed. `tests/smoke/test_stopping.py` runs both ways over real connections.
 
 **Reading the stream back: what `raw_text` is made of (G5, 2026-08-08).** The bytes streamed to the client are also the *only* source of the assistant half of the stored turn, so a parse defect here silently degrades every triplet, summary and embedding downstream. Two mechanisms guard it.
 

@@ -183,6 +183,12 @@ def approve_review_item(item_id: str, body: ReviewApprove = None, db: Session = 
     with service_errors():
         return review_svc.approve(db, item_id, keep_edge_ids=body.keep_edge_ids if body else None)
 
+@router.post("/review-queue/{item_id}/refuse")
+def refuse_review_item(item_id: str, db: Session = Depends(get_db)):
+    """Say no to a change ICE proposes; it is not proposed again."""
+    with service_errors():
+        return review_svc.reject(db, item_id)
+
 @router.post("/review-queue/{item_id}/undo")
 def undo_review_item(item_id: str, db: Session = Depends(get_db)):
     """G77: reverse a background decision that applied itself."""

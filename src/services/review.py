@@ -136,6 +136,8 @@ def reject(db: Session, item_id: str) -> dict:
     item = db.query(ReviewQueue).filter_by(id=uuid.UUID(item_id)).first()
     if not item:
         raise NotFoundError("Item not found")
+    if item.status != "pending":
+        raise ValidationError(f"Only a waiting item can be refused (this one is {item.status!r}).")
     item.status = "rejected"
     db.commit()
     return {"status": "rejected"}

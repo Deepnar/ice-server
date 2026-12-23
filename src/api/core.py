@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from src.api.db import SessionLocal
+from src.services import app_settings
 from src.workers.runtime import MaintenanceRuntime, runtime_lease_fresh
 
 
@@ -79,6 +80,7 @@ def create_core(start_runtime: Optional[bool] = None) -> ICECore:
     guard_db = SessionLocal()
     try:
         check_embedding_stamp(guard_db)
+        app_settings.load(guard_db)
     finally:
         guard_db.close()
 

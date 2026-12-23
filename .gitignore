@@ -75,6 +75,8 @@ backups/
 backups/
 # G23: portable memory exports (personal data — private)
 exports/
+# Files an app sent (services/uploads.py)
+uploads/
 
 # 2026-07-21 pre-B1 cleanup: archived historical/regenerable classifier+NER data (local-only)
 data/archive/

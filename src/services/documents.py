@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from src.ingestion.documents import extract, ingest, parsers
 from src.ingestion.documents import kind as kind_mod
 from src.memory.models import Conversation, Document, DocumentLink
+from src.services import uploads
 from src.services.errors import NotFoundError, ValidationError
 
 logger = structlog.get_logger("ice.services.documents")
@@ -418,12 +419,14 @@ def delete_document(db: Session, document_id: str, dry_run: bool = False) -> dic
     from src.services.conversations import delete_conversation
 
     doc = _require_document(db, document_id)
-    conv_id = str(doc.conversation_id)
+    conv_id, source_path = str(doc.conversation_id), doc.source_path
+    named = {"id": str(doc.id), "filename": doc.filename}      # read now: the row goes with its conversation
     manifest = delete_conversation(db, conv_id, dry_run=dry_run)
     if not dry_run:
+        uploads.forget(source_path)
         # The registry row cascades from the conversation; say so plainly
         # rather than letting the caller wonder.
-        manifest["document"] = {"id": str(doc.id), "filename": doc.filename}
+        manifest["document"] = named
     return manifest
 
 

@@ -12,6 +12,7 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     # The names ICE answers to. A web page on another site can point its own name at this computer and read a server that
     # answers to any name; one that is opened to other machines on purpose adds its name here (comma-separated, * = any).
+    upload_max_mb: int = 500        # the largest file an app may send
     allowed_hosts: str = "localhost,127.0.0.1,[::1],host.docker.internal,testserver"
     classifier_threshold: float = 0.3
     confidence_fallback_threshold: float = 0.5            # as evaluated in the paper (0.75 was the code's own default, never run there)
