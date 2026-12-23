@@ -10,6 +10,7 @@ from pydantic import ValidationError as Invalid
 from src.api.config import Settings, settings
 from src.memory.store_meta import get_meta, set_meta
 from src.services.errors import NotFoundError, ValidationError
+from src.workers import hours
 
 logger = structlog.get_logger("ice.services.settings")
 KEY = "app_settings"
@@ -18,6 +19,7 @@ KEY = "app_settings"
 CHANGEABLE = {
     "context_budget_max": ("The most memory an answer may be given, in tokens. More finds more, and answers begin later.", 2_000, 40_000),
     "session_gap_minutes": ("Minutes of silence after which a chat counts as a new sitting.", 5, 1_440),
+    "background_hours": ("When ICE may learn from your chats: empty for whenever it is quiet, or hours like 22:00-07:00 Asia/Kolkata.", None, None),
     "foreground_read_timeout_seconds": ("Seconds to wait for the model before trying the fallback model.", 10, 3_600),
     "memory_fading_enabled": ("Old exchanges lose strength and are put away. Off, because ICE found less with it.", None, None),
     "conversation_notes_enabled": ("Keep a running summary of long chats. Off, because it did not improve answers.", None, None),
@@ -34,7 +36,12 @@ def _checked(name: str, value):
     try:
         value = TypeAdapter(kind).validate_python(value, strict=kind is bool)
     except Invalid:
-        raise ValidationError(f"{name} takes a {'yes or no (true, false)' if kind is bool else 'number'}.") from None
+        raise ValidationError(f"{name} takes a {'yes or no (true, false)' if kind is bool else 'text' if kind is str else 'number'}.") from None
+    if name == "background_hours":
+        try:
+            hours.read(value)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from None
     if low is not None and not low <= value <= high:
         raise ValidationError(f"{name} must be between {low} and {high}.")
     return value
@@ -42,7 +49,7 @@ def _checked(name: str, value):
 
 def describe() -> list[dict]:
     return [{"name": name, "value": getattr(settings, name), "default": _FROM_FILE[name], "about": about,
-             "type": "boolean" if Settings.model_fields[name].annotation is bool else "number", "lowest": low, "highest": high}
+             "type": {bool: "boolean", str: "text"}.get(Settings.model_fields[name].annotation, "number"), "lowest": low, "highest": high}
             for name, (about, low, high) in CHANGEABLE.items()]
 
 

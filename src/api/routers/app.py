@@ -20,7 +20,7 @@ router = APIRouter(tags=["app"])
 
 
 class Value(BaseModel):
-    value: bool | int | float | None = None
+    value: bool | int | float | str | None = None
 
 
 def _core():
@@ -37,6 +37,20 @@ def read_settings():
 def change_setting(name: str, body: Value, db: Session = Depends(get_db)):
     with service_errors():
         return app_settings.change(db, name, body.value)
+
+
+@router.get("/background")
+async def background():
+    """What ICE does by itself: running now, waiting, and the regular jobs with their last and next run."""
+    runtime = _core()["runtime"]
+    return {"state": "off"} if runtime is None else await asyncio.to_thread(runtime.status)
+
+
+@router.post("/background/run")
+async def run_background_now():
+    """Do what is waiting now, also outside the chosen hours. `waiting` is how much there was."""
+    runtime = _core()["runtime"]
+    return {"waiting": 0 if runtime is None else runtime.run_now()}
 
 
 @router.post("/upload/document")

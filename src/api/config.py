@@ -1,10 +1,11 @@
 """Configuration for the ICE FastAPI proxy."""
 from typing import Literal, Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from src.paths import REPO_ROOT
+from src.workers import hours
 
 
 class Settings(BaseSettings):
@@ -141,6 +142,9 @@ class Settings(BaseSettings):
     # A shared server is never quiet. An exchange that has waited this long is processed even while people are chatting, and is
     # not interrupted: without it, a busy day ends with no facts written.
     background_longest_wait_seconds: int = 900
+    # Empty: whenever ICE is quiet. "22:00-07:00 Asia/Kolkata": only then. What a person sends themselves (a document, an import) never waits
+    # for the hours; what is learned from a chat does.
+    background_hours: str = ""
     # D6/H5: fine-tune never runs unattended. Enough curated labels + a
     # session end → run only if auto_finetune, else one pending review-queue
     # proposal. G9 collapsed fine_tune.MIN_ROWS_TO_PROMOTE into this — the
@@ -1004,6 +1008,12 @@ class Settings(BaseSettings):
     # fallback, so the launch directory decided which retrieval path ran.
     # Real environment variables still win over the file; only the file's
     # location changed.
+    @field_validator("background_hours")
+    @classmethod
+    def _hours_can_be_read(cls, value: str) -> str:
+        hours.read(value)
+        return value
+
     model_config = SettingsConfigDict(env_file=REPO_ROOT / ".env",
                                       env_file_encoding="utf-8")
 

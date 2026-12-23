@@ -89,6 +89,7 @@ ICE answers only to this computer. There is no sign-in yet, so do not open its p
 | `/user-control`, `/memory-slots` | what ICE remembers: read, change, undo, refuse, delete |
 | `POST /upload/document?filename=…`, `POST /upload/import?filename=…` | send a document, or chats exported from another assistant; the body is the file itself |
 | `GET /settings`, `PUT /settings/{name}` | the settings an app may change; a change holds at once and after a restart |
+| `GET /background`, `POST /background/run` | what ICE is doing by itself, what waits, when each job ran; do it now. The setting `background_hours` (`22:00-07:00 Asia/Kolkata`) keeps learning to those hours |
 | `GET /export` | every memory in one zip of plain text files. The exact copy that can be put back is `./ice backup` and `./ice restore` |
 | `GET /doctor` | what works and what is missing |
 

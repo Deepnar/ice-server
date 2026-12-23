@@ -40,7 +40,7 @@ import importlib
 import random
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
@@ -49,6 +49,7 @@ import structlog
 from sqlalchemy import text
 
 from src.api.config import settings
+from src.workers import hours
 from src.workers.gpu_check import is_gpu_busy
 
 logger = structlog.get_logger("ice.workers.runtime")
@@ -113,6 +114,22 @@ JOBS: dict[str, JobSpec] = {
     # a cadence scan instead of a watchdog thread nothing ever started.
     "ingest_folder":           JobSpec("src.ingestion.documents.watch_folder:run_watch_folder", "cpu", needs_db=True),
 }
+
+# What each job is, in words an app can show.
+ABOUT = {
+    "post_flight": "Learning from your last messages", "facts_extract": "Writing facts from a pinned message",
+    "chunk_pending_documents": "Cutting documents into passages", "write_pending_pieces": "Making exchanges searchable piece by piece",
+    "cluster_assignment": "Sorting chats by subject", "cluster_merge": "Joining subjects that are the same",
+    "decay_episodic": "Keeping the strength of old exchanges", "decay_codex": "Keeping the strength of facts",
+    "decay_procedural": "Keeping the strength of habits", "reflection": "Looking over what was learned",
+    "batch_summarize": "Summarising older chats", "conversation_summary": "Summarising long chats",
+    "maintenance_agent": "Checking memory for mistakes", "fine_tune": "Learning from your corrections",
+    "project_reconcile": "Reading a project's new commits", "project_poll": "Looking for new commits",
+    "decision_extract": "Finding decisions in a project", "import_replay": "Importing chats",
+    "ingest_document": "Reading a document", "ingest_folder": "Looking for new documents",
+}
+# Sent by the person, who is waiting for it: the chosen hours do not hold it back.
+ASKED_FOR = {"import_replay", "ingest_document", "facts_extract"}
 
 # Ledger pseudo-job recording the last session-end burst (§2.3).
 BURST_STAMP = "session_end_burst"
@@ -229,6 +246,7 @@ class MaintenanceRuntime:
         self._tick_task: Optional[asyncio.Task] = None
         self._stopping = False
 
+        self._run_now = False                 # a person pressed "run now": until the queue is empty
         self._generation_inflight = 0
         self._last_activity: Optional[datetime] = None
         self._started_at: Optional[datetime] = None
@@ -337,6 +355,11 @@ class MaintenanceRuntime:
         return (self._generation_inflight > 0
                 or self._idle_seconds() <= settings.job_yield_grace_seconds)
 
+    def _allowed(self, name: str) -> bool:
+        """The chosen hours. They hold back only work for the graphics card that nobody is waiting for."""
+        return (self._run_now or hours.open_now(settings.background_hours)
+                or name in ASKED_FOR or self._jobs[name].lane != "gpu")
+
     def _waited_too_long(self, name: str, kwargs: dict) -> bool:
         since = self._waiting_since.get(_job_key(name, kwargs))
         return since is not None and time.monotonic() - since > settings.background_longest_wait_seconds
@@ -344,6 +367,8 @@ class MaintenanceRuntime:
     def _gpu_ready(self, for_event: bool) -> bool:
         if self._generation_inflight:
             return False
+        if self._run_now:
+            return not is_gpu_busy()
         threshold = (settings.idle_burst_seconds if for_event
                      else settings.user_active_threshold_seconds)
         if self._idle_seconds() <= threshold:
@@ -435,6 +460,39 @@ class MaintenanceRuntime:
                 # _run_job; this catches pump-level bugs and DB outages).
                 logger.error("maintenance_tick_failed", error=str(exc))
 
+    def run_now(self) -> int:
+        """Do everything that waits, also outside the chosen hours. Returns how much waits. An answer being written still comes first."""
+        with self._lock:
+            waiting = len(self._queue)
+        if waiting:
+            self._run_now = True
+            task = asyncio.get_running_loop().create_task(self._pump())
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        return waiting
+
+    def status(self) -> dict:
+        """What runs, what waits and why, and when each regular job ran and is next due."""
+        with self._lock:
+            waiting = Counter(name for name, _, _ in self._queue)
+            waiting.update(name for _, _, name, _, _ in self._retries)
+            running = sorted({key.split("|", 1)[0] for key in self._running_keys})
+        rows, now = self._ledger_rows() if self._db_factory is not None else {}, datetime.now(timezone.utc)
+        regular = []
+        for name, interval in self._intervals.items():
+            if name not in self._jobs or job_switched_off(name):
+                continue
+            row = rows.get(name) or {}
+            due = overdue_seconds(now, interval, row.get("last_started"), row.get("last_finished"))
+            regular.append({"job": name, "about": ABOUT[name], "every_seconds": interval, "last_finished": row.get("last_finished"),
+                            "last_status": row.get("last_status"), "last_error": row.get("last_error"), "due_in_seconds": max(0, round(-due))})
+        is_open = hours.open_now(settings.background_hours)
+        return {"state": ("elsewhere" if self.standby else "working" if running else "waiting_for_quiet" if waiting and is_open
+                          else "waiting_for_hours" if waiting else "resting"),
+                "hours": settings.background_hours, "in_hours": is_open,
+                "running": [{"job": n, "about": ABOUT[n]} for n in running],
+                "waiting": [{"job": n, "about": ABOUT[n], "count": c} for n, c in waiting.most_common()], "regular": regular}
+
     async def _pump(self, force_overdue: bool = False) -> None:
         self._drain_due_retries()
         self._dispatch_events()
@@ -443,7 +501,7 @@ class MaintenanceRuntime:
         if force_overdue or self.is_idle():
             # Ledger reads happen in a thread (G24: no sync DB on the loop);
             # task spawning stays on the loop.
-            overdue = await asyncio.to_thread(self._overdue_names)
+            overdue = [n for n in await asyncio.to_thread(self._overdue_names) if self._allowed(n)]
             for name in overdue:
                 self._spawn(name, {}, 0, source="overdue")
             await asyncio.to_thread(self._maybe_session_end_burst)
@@ -453,7 +511,8 @@ class MaintenanceRuntime:
             # when there is genuinely nothing to do: no overdue job just
             # dispatched, nothing running, nothing queued — otherwise we would
             # unload a model the next job reloads seconds later.
-            if not overdue and not self._tasks and not self._queue:
+            # Work that waits for its hours does not hold the card until then.
+            if not overdue and not self._tasks and not any(self._allowed(n) for n, _, _ in list(self._queue)):
                 await asyncio.to_thread(self._release_bg_model_once)
 
     def _release_bg_model_once(self) -> None:
@@ -492,13 +551,16 @@ class MaintenanceRuntime:
             self._queue.clear()
         for name, kwargs, attempt in items:
             spec = self._jobs[name]
-            if spec.lane == "gpu" and not self._gpu_ready(for_event=True) and not self._waited_too_long(name, kwargs):
+            if not self._allowed(name) or (
+                    spec.lane == "gpu" and not self._gpu_ready(for_event=True) and not self._waited_too_long(name, kwargs)):
                 kept.append((name, kwargs, attempt))
                 continue
             self._spawn(name, kwargs, attempt, source="event")
         if kept:
             with self._lock:
                 self._queue.extendleft(reversed(kept))
+        elif not items and not self._running_keys:
+            self._run_now = False
 
     def _overdue_names(self) -> list:
         """Thread-side ledger read: due periodic jobs, longest-overdue first."""
@@ -545,7 +607,8 @@ class MaintenanceRuntime:
         try:
             async with lane:
                 overdue = source == "event" and self._waited_too_long(name, kwargs)
-                if spec.lane == "gpu" and not overdue and not self._gpu_ready(for_event=source == "event"):
+                if not self._allowed(name) or (
+                        spec.lane == "gpu" and not overdue and not self._gpu_ready(for_event=source == "event")):
                     # Dispatch can precede a long wait for the lane. The user
                     # may return meanwhile; this job has not started or failed.
                     with self._lock:
@@ -743,11 +806,11 @@ class MaintenanceRuntime:
         db = self._db_factory()
         try:
             rows = db.execute(text(
-                "SELECT job_name, last_started, last_finished, last_status "
+                "SELECT job_name, last_started, last_finished, last_status, last_error "
                 "FROM maintenance_ledger")).fetchall()
             return {r.job_name: {"last_started": r.last_started,
                                  "last_finished": r.last_finished,
-                                 "last_status": r.last_status} for r in rows}
+                                 "last_status": r.last_status, "last_error": r.last_error} for r in rows}
         finally:
             db.close()
 

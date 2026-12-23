@@ -1617,6 +1617,7 @@ api/main.py constructs FastAPI(title="ICE Proxy", description="Infinite Context 
 | **POST** | /chats/\{id\}/stop | end the answer being written (`src/api/stopping.py`); `stopped` is false when there is none |
 | **GET/PUT** | /settings, /settings/\{name\} | the settings an app may change (`src/services/app_settings.py`): a fixed list, each read live, kept in `store_meta` under `app_settings`, loaded by `create_core()`, winning over `.env`; value null puts it back |
 | **POST** | /upload/document, /upload/import | the body is the file, `filename` in the query (`src/services/uploads.py`); kept under `$ICE_DATA/uploads` because the sliced job reads it again, removed with its document, or a day after an import no longer needs it; `upload_max_mb` |
+| **GET/POST** | /background, /background/run | `MaintenanceRuntime.status()`: running, waiting, each regular job's last and next run; `run_now()`: everything waiting, also outside the chosen hours, an answer being written still first |
 | **GET** | /export | `memory/portability.export_store` as one zip, no vectors; nothing stays on the server |
 | **GET/POST/PUT/DELETE** | /user-control/model-registry… | registry dump/refresh/edit/delete |
 
@@ -1656,6 +1657,8 @@ A single PostgreSQL instance with the pgvector extension is the unified store. a
 ### **10.3 In-process maintenance runtime (Celery + Redis removed, C7)**
 
 The former Celery-over-Redis stack (broker = backend = redis_url, implicit default queue, the unused result backend flagged as G18) was deleted 2026-07-11 by roadmap C7 and replaced by the in-process `MaintenanceRuntime` described in §8/§8.1 — one asyncio tick inside the app process, ledger-backed schedule state, lane semaphores instead of queues. Redis's three remaining uses died with it: the broker (gone), the `ice:last_chat_completed` activity flag (now the runtime's in-process `last_activity`), and the `chat:completed` pub/sub (zero subscribers — deleted). docker-compose now runs **postgres only**. The `data/post_flight_buffer.jsonl` write-ahead fallback was deleted with the broker (its replayer never ran — an in-process enqueue's only failure mode is the app being down, in which case the turn wasn't stored either); idempotency keys remain the at-least-once guard.
+
+**Chosen hours (`background_hours`, 2026-12-23).** Empty by default: work runs whenever ICE is quiet. With hours (`src/workers/hours.py`, a time zone is required because a container runs in UTC) gpu-lane work waits for them, and `background_longest_wait_seconds` does not override them. A document, an import or a pinned message is not held back, nor is cpu-lane work. Exchanges can be searched at once; the facts in them are written when the hours come. Waiting work does not keep the background model on the card.
 
 ### **10.4 Idempotency architecture**
 
