@@ -247,8 +247,8 @@ class MaintenanceRuntime:
         self._lock = threading.Lock()         # enqueue may be called from job threads
         self._tasks: set = set()
         self._tick_task: Optional[asyncio.Task] = None
+        self._loop = None                 # the server's, once started
         self._stopping = False
-
         self._run_now = False                 # a person pressed "run now": until the queue is empty
         self._generation_inflight = 0
         self._last_activity: Optional[datetime] = None
@@ -469,12 +469,13 @@ class MaintenanceRuntime:
             waiting = len(self._queue)
         if waiting:
             self._run_now = True
+            loop = self._loop or asyncio.get_running_loop()
 
             def begin():
-                task = self._loop.create_task(self._pump())
+                task = loop.create_task(self._pump())
                 self._tasks.add(task)
                 task.add_done_callback(self._tasks.discard)
-            self._loop.call_soon_threadsafe(begin)          # also asked for from a worker thread (a typed command)
+            loop.call_soon_threadsafe(begin)          # also asked for from a worker thread (a typed command)
         return waiting
 
     def status(self) -> dict:

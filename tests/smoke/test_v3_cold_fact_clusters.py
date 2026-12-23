@@ -129,7 +129,7 @@ def identities(reader, scope, embedding):
 @pytest.mark.parametrize("mode,expected", [
     ("ordinary", {"a", "b", "both", "empty", "unknown"}),
     ("matching", {"a", "both", "empty"}),
-    ("explicit_matching", {"a", "both", "empty"}),
+    ("explicit_matching", {"a", "both"}),          # chosen by the person: what is in no subject is not in it
     ("disjoint", {"empty"}),
     ("exclude_b", {"a", "empty"}),
     ("include_a_exclude_b", {"a", "empty"}),
