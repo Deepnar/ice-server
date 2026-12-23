@@ -84,6 +84,7 @@ ICE answers only to this computer. There is no sign-in yet, so do not open its p
 | `POST /v1/chat/completions` | OpenAI's format, streamed or whole. Name the chat with the header `X-ICE-Conversation-ID`; without it ICE recognises the chat by its messages. With `X-ICE-Events: 1` the stream also says what ICE recalled |
 | `GET /v1/models` | `ice-proxy` lets ICE choose; any other name is that model |
 | `GET /chats`, `GET /chats/{id}` | the chats, a search, and one chat's messages with the memories each answer used |
+| `POST /memory/recall`, `POST /memory/keep` | for an app whose own agent answers: ICE's memory for one message, then the finished exchange back. Send the message and the final answer, not what the agent's tools read |
 | `POST /chats/{id}/stop` | stop the answer being written. What was asked and what was written so far are kept; closing the connection does the same |
 | `/user-control`, `/memory-slots` | what ICE remembers: read, change, undo, refuse, delete |
 | `POST /upload/document?filename=…`, `POST /upload/import?filename=…` | send a document, or chats exported from another assistant; the body is the file itself |

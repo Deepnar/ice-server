@@ -19,6 +19,7 @@ import httpx
 import structlog
 from fastapi import BackgroundTasks, Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from src.api import client_chat, stopping
@@ -39,7 +40,7 @@ from src.api.memory_decision import (
     estimate_recent_window_tokens,
 )
 from src.api.memory_preparation import prepare_memory_context
-from src.api.prompt_assembler import bookmarked_turn_texts
+from src.api.prompt_assembler import bookmarked_turn_texts, memory_text
 from src.api.routers import app as app_router
 from src.api.routers import chats, facts, memory_slots, projects, user_control
 from src.classifier.classifier import PyTorchClassifier
@@ -319,6 +320,20 @@ async def store_turn_async(
         log.warning("turn_spans_multiple_models", segments=len(raw_stream_segments),
                     final_model=model_used)
 
+    await store_exchange(correlation_id, user_message, full_assistant_text, conversation_id, topic_tags, intent_tags, context_reliance,
+                         model_used, is_private, memories)
+
+
+def exchange_key(correlation_id: str, user_message: str) -> str:
+    return hashlib.sha256(f"{correlation_id}:{user_message}".encode("utf-8")).hexdigest()
+
+
+async def store_exchange(correlation_id: str, user_message: str, full_assistant_text: str, conversation_id: uuid.UUID, topic_tags: list,
+                         intent_tags: list, context_reliance: str, model_used: str = "", is_private: bool = False,
+                         memories: Optional[list] = None) -> Optional[str]:
+    """Keep one finished exchange and queue what is learned from it. Its id, or None when it could not be kept (said in the log)."""
+    log = logger.bind(correlation_id=correlation_id)
+
     # 2. Offload CPU-heavy tensor tasks to avoid event loop starvation
     embedding = await asyncio.to_thread(
         classifier.embedder.encode, user_message, convert_to_tensor=False
@@ -328,8 +343,7 @@ async def store_turn_async(
     )
 
     # 3. Establish deterministic idempotency boundaries
-    raw_key = f"{correlation_id}:{user_message}"
-    idempotency_key = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    idempotency_key = exchange_key(correlation_id, user_message)
 
     write_db = SessionLocal()
     try:
@@ -395,11 +409,13 @@ async def store_turn_async(
             # lifespan (standalone tests) — surface it, never swallow it.
             log.error("maintenance_core_not_started_post_flight_skipped",
                       batch_id=str(turn.batch_id))
+        return str(turn.id)
 
     except Exception as exc:
         write_db.rollback()
         # SQL/provider exception text can include raw prompt parameters.
         log.error("failed_to_store_turn", error_type=type(exc).__name__)
+        return None
     finally:
         write_db.close()
 
@@ -415,6 +431,12 @@ async def chat_completions(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ):
+    return await chat_turn(request, background_tasks, db)
+
+
+async def chat_turn(request, background_tasks, db, only_memory: bool = False):
+    """One message: what ICE remembers for it, then the answer. *only_memory*: the memory alone, found in exactly the same way, for an
+    app whose own agent answers (`POST /memory/recall`)."""
     body = await request.json()
     asked = client_chat.read(body.get("messages"))
     messages, user_message = asked.messages, asked.message
@@ -437,14 +459,14 @@ async def chat_completions(
             content={"error": "No user message found in the request."},
         )
 
-    if client_chat.is_apps_own_job(request.headers, asked):
+    if not only_memory and client_chat.is_apps_own_job(request.headers, asked):
         log.info("apps_own_job", stored=False)
         return await pass_through(messages, model_name, streamed)
 
     # G26: conversation + scope must resolve BEFORE classification —
     # classify() reads conversation_id for its CL7 context prefix.
     conversation_id = (await asyncio.to_thread(client_chat.resolve, db, request.headers, asked)).id
-    stop_asked = stopping.answering(conversation_id)
+    stop_asked = None if only_memory else stopping.answering(conversation_id)
 
     # ── Scope from conversation metadata ──
     # C6: built by the shared resolver (services/scoping.py), which the MCP
@@ -462,7 +484,7 @@ async def chat_completions(
     # prompt; unknown /x gets a help hint, never silent fallthrough). Handled
     # commands stream a normal SSE completion and skip storage/post-flight
     # entirely — the chat_command journal is the record.
-    if user_message.split("\n", 1)[0].lstrip().startswith("/"):
+    if not only_memory and user_message.split("\n", 1)[0].lstrip().startswith("/"):
         cmd_result = await asyncio.to_thread(
             try_handle, db,
             core.runtime if core is not None else None,
@@ -578,7 +600,7 @@ async def chat_completions(
                  memory=memory_budget,
                  question_tokens=total_budget - memory_budget
                  - settings.context_generation_reserve)
-    total_budget = memory_budget
+    total_budget = min(memory_budget, body["memory_tokens"]) if body.get("memory_tokens") else memory_budget
 
     # ── Retrieval & prompt assembly ──
     result.prompt = user_message
@@ -669,6 +691,10 @@ async def chat_completions(
         active_slots=prepared.item_counts["slots"],
         bookmarked_count=prepared.item_counts["bookmarks"],
     )
+
+    if only_memory:
+        return JSONResponse({"conversation_id": str(conversation_id), "text": memory_text(messages, bool(fragments)), "memories": memories,
+                             "private": is_private_conversation})
 
     # (Model selection happens above, before budgeting/retrieval — C16.)
 
@@ -811,6 +837,61 @@ async def chat_completions(
         memories=memories,
     )
     return await respond(generate(), model_to_use, streamed, conversation_id, with_events)
+
+
+class ForMessage(BaseModel):
+    conversation_id: str = Field(min_length=1)
+    message: str = Field(min_length=1, pattern=r"\S")
+    model: Optional[str] = None                         # the model that will answer, when ICE knows it: it sets how much fits
+    memory_tokens: Optional[int] = Field(None, ge=500)  # at most this much, when it is another model
+
+
+class Finished(BaseModel):
+    conversation_id: str = Field(min_length=1)
+    id: str = Field(min_length=1)                       # the app's own id of this exchange: sent again, it is kept once
+    message: str = Field(min_length=1, pattern=r"\S")
+    answer: str = Field(min_length=1, pattern=r"\S")
+    model: str = ""
+    memories: Optional[list[dict]] = None               # as /memory/recall gave them, to show beside the answer later
+
+
+class _Message:
+    """One message as the chat address receives it."""
+
+    def __init__(self, asked: ForMessage):
+        self.headers = {"X-ICE-Conversation-ID": asked.conversation_id}
+        self.body = {"model": asked.model or get_fallback_model(), "memory_tokens": asked.memory_tokens, "messages": [{"role": "user", "content": asked.message}]}
+
+    async def json(self):
+        return self.body
+
+
+@app.post("/memory/recall")
+async def recall_for_message(asked: ForMessage, db: Session = Depends(get_db)):
+    """What ICE would give its own answer for this message, for an app whose own agent answers. The chat's own last messages are not in it:
+    the agent has them. No exchange is kept until /memory/keep."""
+    return await chat_turn(_Message(asked), None, db, only_memory=True)
+
+
+@app.post("/memory/keep")
+async def keep_exchange(done: Finished, db: Session = Depends(get_db)):
+    """Keep an exchange another agent answered: what the person wrote and the final answer. What its tools read is not sent here, and so
+    never becomes something the person said."""
+    if core is not None and core.runtime is not None:
+        core.runtime.note_user_activity()
+    asked = client_chat.read([{"role": "user", "content": done.message}])
+    conv = await asyncio.to_thread(client_chat.resolve, db, {"X-ICE-Conversation-ID": done.conversation_id}, asked)
+    own_id = f"{conv.id}:{done.id}"
+    kept = db.query(EpisodicMemory.id).filter_by(idempotency_key=exchange_key(own_id, asked.message)).first()
+    if kept:
+        return {"id": str(kept.id), "already_kept": True}
+    result = await asyncio.to_thread(classifier.classify, asked.message, conversation_id=str(conv.id))
+    stored = await store_exchange(own_id, asked.message, done.answer.strip(), conv.id, result.topic_tags, result.intent_tags, result.context_reliance,
+                                  done.model, conv.memory_scope_type == "none", done.memories)
+    if stored is None:
+        return JSONResponse({"error": "The exchange could not be kept; send it again."}, status_code=503)
+    client_chat.ended(asked.message, done.answer)
+    return {"id": stored, "already_kept": False}
 
 
 async def respond(chunks, model: str, streamed: bool, conversation_id=None, with_events: bool = False):
