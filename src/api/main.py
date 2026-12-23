@@ -13,7 +13,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 import httpx
 import structlog
@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from src.api import client_chat, stopping
+from src.api import client_chat, look_again, stopping
 from src.api.answers import about_the_search, collect, only_the_answer, used_memories
 from src.api.chat_commands import command_sse_stream, is_command, try_handle
 from src.api.config import settings
@@ -265,6 +265,7 @@ async def store_turn_async(
     log = logger.bind(correlation_id=correlation_id)
     if generation_state is not None:
         model_used = generation_state.get("model_used", model_used)
+        predicted_prompt_tokens = generation_state.get("prompt_tokens", predicted_prompt_tokens)
     stopped = generation_state is not None and generation_state.get("stopped")
     if generation_state is not None and not generation_state.get("complete") and not stopped:
         log.warning("turn_not_stored_incomplete_generation", model=model_used)
@@ -510,7 +511,9 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
             core.runtime if core is not None else None,
             conv_row, user_message, scope,
         )
-        if cmd_result is not None:
+        if cmd_result is not None and cmd_result["outcome"] == "send":       # /deeper: a question after all, to be looked for further
+            user_message, body["deeper"] = cmd_result["send"], True
+        elif cmd_result is not None:
             told = sse_event("command", {k: cmd_result[k] for k in ("command", "outcome", "ask", "opens")})
             return await respond([told, *command_sse_stream(cmd_result["text"])], "ice-commands", streamed, conversation_id, with_events)
 
@@ -681,13 +684,18 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
                      project_id=scope["project_id"],
                      rendered=bool(session_start_text))
 
-    memory = await asyncio.to_thread(
-        prepare_memory_context, db=db, classifier=classifier, classification=result,
-        conversation_id=conversation_id, user_message=user_message, scope=scope,
-        turn_count=turn_count, total_tokens=total_tokens, total_budget=total_budget,
-        serving_window=effective_window, base_retrieve=mem_decision.retrieve,
-        memory_slots=memory_slots_list, bookmarked_texts=bookmarked_texts,
-        session_start_text=session_start_text, constraints_text=constraints_text)
+    def remember(session, slots, again=None):
+        return prepare_memory_context(
+            db=session, classifier=classifier, classification=result,
+            conversation_id=conversation_id, user_message=user_message, scope=scope,
+            turn_count=turn_count, total_tokens=total_tokens, total_budget=total_budget,
+            serving_window=effective_window, base_retrieve=mem_decision.retrieve,
+            memory_slots=slots, bookmarked_texts=bookmarked_texts,
+            session_start_text=session_start_text, constraints_text=constraints_text, again=again)
+
+    deeper = body.get("deeper")                    # the person or their agent asks for the wide search at once, maybe with words of its own
+    deeper = None if not deeper else [] if deeper is True else [w for w in ([deeper] if isinstance(deeper, str) else deeper) if isinstance(w, str) and w.strip()][:look_again.SEARCHES]
+    memory = await asyncio.to_thread(remember, db, memory_slots_list, deeper)
     prepared, fragments = memory.prepared, memory.fragments
     mem_decision.retrieve = memory.retrieve
     messages, ledger, plan = prepared.messages, prepared.ledger, prepared.removed
@@ -722,6 +730,9 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         bookmarked_count=prepared.item_counts["bookmarks"],
     )
 
+    # The model may ask for one more look, unless this was it already, or the chat uses nothing but itself.
+    may_look = settings.look_again_enabled and deeper is None and not this_chat_only
+    to_send = messages if deeper is None else look_again.with_note(messages, look_again.looked(deeper))
     if only_memory:
         return JSONResponse({"conversation_id": str(conversation_id), "text": memory_text(messages, bool(fragments)), "memories": memories, "search": search,
                              "private": is_private_conversation})
@@ -738,15 +749,24 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
 
     answers_where = other.where if other else await asyncio.to_thread(where_it_runs, model_name, generation_base_url)
 
+    def look_wider(words: list) -> tuple:
+        with SessionLocal() as session:            # the request's own session may be closed while an answer streams
+            slots = session.query(MemorySlot).filter_by(is_active=True).all()
+            found = remember(session, [s for s in slots if not this_chat_only or s.scope_tier == "conversation"], words)
+            pieces = evidence_after_eviction(found.fragments, found.prepared.removed)
+            record_graph_access(session, pieces, stage="prompt_prepared")
+            return found.prepared.messages, used_memories(session, pieces, " ".join([user_message, *words])), about_the_search(found, pieces)
+
     async def generate():
-        nonlocal model_to_use
+        nonlocal model_to_use, to_send
 
         async def forward(model: str, base_url: str, native: bool,
                           window: int | None, segment: list[str]):
             sent = other if other is not None and model == other.name else None
             request_spec = build_generation_request(
-                sent.model if sent else model, messages, prompt_tokens, window, base_url, native,
+                sent.model if sent else model, to_send, count_tokens_messages(to_send), window, base_url, native,
                 providers.headers(sent.key) if sent else None, sent is not None)
+            generation_state["prompt_tokens"] = count_tokens_messages(to_send)
             timeout = httpx.Timeout(settings.foreground_read_timeout_seconds,
                                     connect=10.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
@@ -800,10 +820,24 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
             try:
                 primary_segment: list[str] = []
                 raw_stream_segments.append(primary_segment)
-                async for chunk in stopping.until_stopped(
-                        forward(model_to_use, generation_base_url, local_ollama,
-                                effective_window, primary_segment), stop_asked):
+                def answering():
+                    return stopping.until_stopped(forward(model_to_use, generation_base_url, local_ollama, effective_window, primary_segment), stop_asked)
+
+                wish = []
+                if may_look:
+                    to_send = look_again.with_note(messages, look_again.OFFER)
+                async for chunk in look_again.answer_or_wish(answering(), wish, user_message) if may_look else answering():
                     yield chunk
+                if wish and not stop_asked.is_set():
+                    primary_segment.clear()        # the wish is not part of the answer
+                    yield sse_event("looking_again", {"for": wish})
+                    wider, found, about = await asyncio.to_thread(look_wider, wish)
+                    log.info("looked_again", searches=len(wish), found=about["found"], given=about["given"])
+                    memories[:] = found            # what is kept beside the answer
+                    yield sse_event("memories", {"conversation_id": str(conversation_id), "memories": found, "search": {**about, "again_for": wish}})
+                    to_send = look_again.with_note(wider, look_again.looked(wish))
+                    async for chunk in answering():
+                        yield chunk
             except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
                 if other is not None:              # the person chose it: another model does not answer in its name
                     log.warning("provider_timeout", model=model_to_use, error_type=type(e).__name__)
@@ -814,6 +848,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
                 yield sse_event("degraded", {"reason": "primary_model_timeout", "fallback": get_fallback_model()})
                 model_to_use = get_fallback_model()
                 generation_state["model_used"] = model_to_use
+                to_send = messages
                 yield sse_event("generating", {"model": model_to_use})
                 fallback_segment: list[str] = []
                 raw_stream_segments.append(fallback_segment)
@@ -852,7 +887,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
                 generation_state["stopped"] = True
                 yield "data: [DONE]\n\n"
             if generation_state["complete"]:       # before the app sees the end: its own jobs about this exchange come next
-                client_chat.ended(user_message, _parse_sse_text("\n".join("".join(x) for x in raw_stream_segments))[0])
+                client_chat.ended(asked.message, _parse_sse_text("\n".join("".join(x) for x in raw_stream_segments))[0])
         except (asyncio.CancelledError, GeneratorExit):        # the app closed the connection
             generation_state["stopped"] = not generation_state["complete"]
             raise
@@ -885,6 +920,7 @@ class ForMessage(BaseModel):
     message: str = Field(min_length=1, pattern=r"\S")
     model: Optional[str] = None                         # the model that will answer, when ICE knows it: it sets how much fits
     memory_tokens: Optional[int] = Field(None, ge=500)  # at most this much, when it is another model
+    deeper: Union[bool, list[str]] = False              # look wider than usual, with these further searches if any: for when the first memory did not hold it
     look_in: Optional[list[str]] = None                 # chats the person named for this message: only those, and this one, are searched
 
 
@@ -902,7 +938,7 @@ class _Message:
 
     def __init__(self, asked: ForMessage):
         self.headers = {"X-ICE-Conversation-ID": asked.conversation_id}
-        self.body = {"model": asked.model or settings.answer_model or get_fallback_model(), "memory_tokens": asked.memory_tokens, "look_in": asked.look_in,
+        self.body = {"model": asked.model or settings.answer_model or get_fallback_model(), "memory_tokens": asked.memory_tokens, "look_in": asked.look_in, "deeper": asked.deeper,
                      "messages": [{"role": "user", "content": asked.message}]}
 
     async def json(self):

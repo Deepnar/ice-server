@@ -20,7 +20,8 @@ from typing import Callable, Optional
 import structlog
 
 from src.api.config import settings
-from src.memory.models import ReviewQueue
+from src.memory.models import EpisodicMemory, ReviewQueue
+from src.memory.source import source_units
 from src.services import bookmarks as bookmarks_svc
 from src.services import chat_memory
 from src.services import conversations as conversations_svc
@@ -109,7 +110,7 @@ def choices(db, name: str, conv=None, typed: str = "") -> list[dict]:
 
 def try_handle(db, runtime, conv, text: str, scope: Optional[dict] = None) -> Optional[dict]:
     """Do what a typed command says. None when *text* is an ordinary message; else a dict with `command`, `text` (the reply), `outcome`
-    (done, shown, asked, refused, failed, unknown), `ask` (a question for the person) and `opens` (a screen)."""
+    (done, shown, asked, refused, failed, unknown, send), `ask` (a question for the person) and `opens` (a screen)."""
     parts = _match(text)
     if parts is None:
         return None
@@ -136,6 +137,17 @@ def try_handle(db, runtime, conv, text: str, scope: Optional[dict] = None) -> Op
             reply.update(outcome="failed", text=f"⚠ /{word} did not work ({type(e).__name__}). The log says more: `ice logs`.")
     logger.info("chat_command", command=word, conversation_id=chat, outcome=reply["outcome"])
     return {"handled": True, "command": word, **reply}
+
+
+def _deeper(db, conv, args, body, scope):
+    """Not answered here: the question goes to the model, with the wide search. An app that runs commands itself sends `send` as a message with `deeper: true`."""
+    question = "\n".join(p for p in (args, body) if p)
+    if not question:
+        last = db.query(EpisodicMemory).filter_by(conversation_id=conv.id).order_by(EpisodicMemory.timestamp.desc()).first()
+        question = "\n".join(u.text for u in source_units(last) if u.role == "user") if last is not None else ""
+    if not question.strip():
+        raise ValidationError("nothing was asked in this chat yet; write the question after /deeper")
+    return {"text": "Looking further in memory.", "outcome": "send", "send": question}
 
 
 def _done(text: str) -> dict:
@@ -456,6 +468,7 @@ COMMANDS = (
             opens="notes", old=("slots",)),
     Command("knows", "The facts ICE has about something", _knows, "a word or a name", opens="facts"),
     Command("search", "Look through memory without asking the model", _search, "what to look for"),
+    Command("deeper", "Look further in memory and answer again", _deeper, "[a question; without one, the last]"),
     Command("forget", "Find memories and choose which to delete", _forget, "what to forget"),
     Command("bookmark", "Keep the last exchange word for word", _bookmark),
     Command("uses", "What this chat may remember", _uses, "[" + " | ".join(USES) + "]", "chat", lambda db, conv: list(USES.items()), opens="chat-memory", old=("scope",)),

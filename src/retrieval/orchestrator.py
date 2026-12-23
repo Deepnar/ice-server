@@ -176,6 +176,16 @@ _SOURCE_ROWS = """
     WHERE NOT EXISTS (SELECT 1 FROM episodic_memory warm WHERE warm.id = cold.id)
 """
 
+def _best_of(*lists):
+    """One list of the same leg's finds for several searches, best first; a piece found twice keeps its better score."""
+    best = {}
+    for f in (f for found in lists for f in found):
+        key = (f.source_batch_id, f.origin_fact_ids, f.text)
+        if key not in best or f.score > best[key].score:
+            best[key] = f
+    return sorted(best.values(), key=lambda f: -f.score)
+
+
 class HybridRetrievalOrchestrator:
     _left_out = frozenset()       # messages and facts the person does not want in this chat; retrieve() sets it
 
@@ -507,8 +517,9 @@ class HybridRetrievalOrchestrator:
         prompt_embedding: list[float],
         scope: Optional[dict] = None,
         *, defer_exposure: bool = False,
-        exclude_rows=None,
+        exclude_rows=None, also=(),
     ) -> List[ContextFragment]:
+        # also: (words, vector) of further searches for the same question. What each finds competes in one list, read against the question itself.
         # Episodic rows the prompt's recent window already shows (memory_preparation
         # decides when that is safe); they are dropped after fusion on every path.
         self._exclude_rows = frozenset(str(r) for r in (exclude_rows or ()))
@@ -540,7 +551,7 @@ class HybridRetrievalOrchestrator:
         # single-leg mode, so it fires only when the classifier is genuinely
         # lost about WHAT the user wants.
         topic_conf, intent_conf = _head_confidences(classification)
-        if (topic_conf < settings.confidence_fallback_threshold
+        if (not also and topic_conf < settings.confidence_fallback_threshold
                 and intent_conf < settings.confidence_fallback_threshold):
             logger.info("wide_net_fallback_triggered",
                         topic_confidence=round(topic_conf, 3),
@@ -650,6 +661,10 @@ class HybridRetrievalOrchestrator:
             "cold": self._cold_lookup(prompt_keywords, conv_id, scope,
                                       prompt_embedding),
         }
+        for words, vector in also:
+            legs["bm25"] = _best_of(legs["bm25"], self._bm25_episodic(classification, scope, conv_id, words))
+            legs["vector"] = _best_of(legs["vector"], self._vector_episodic(vector, classification, scope, conv_id))
+            legs["codex"] = _best_of(legs["codex"], self._facts_leg(words, vector, scope, conv_id))
 
         # ── Dynamic leg weighting (blended over all active intents) ──
         # G9: the table itself is settings.retrieval_leg_* and the blend lives

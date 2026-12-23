@@ -81,17 +81,27 @@ def _shown_recent_rows(dry, retrieval_budget):
     return frozenset(rows)
 
 
+def _room_again(ledger, normal: int) -> int:
+    """Tokens of memory for a second look: more than the first, as far as the model's window goes."""
+    wanted = int(normal * settings.look_again_room)
+    if ledger.serving_window > 0:
+        wanted = min(wanted, int(ledger.available() / max(1.0, ledger.safety_margin)) - ledger.total())
+    return max(normal, wanted)
+
+
 def prepare_memory_context(*, db, classifier, classification, conversation_id,
                            user_message, scope, turn_count, total_tokens,
                            total_budget, serving_window, base_retrieve,
                            memory_slots, bookmarked_texts,
                            session_start_text=None, constraints_text=None,
-                           bookmarked_artifacts=None):
+                           bookmarked_artifacts=None, again=None):
     """Assemble before judging; candidate fetches are not final exposures.
 
     Used by the chat route and available to answer/replay instruments. The
     caller still owns graph-access recording and downstream answer generation.
     """
+    # again: look a second time, with these further searches (it may be empty). Whether to look is settled then, and there is more room for what is found.
+    base_retrieve = base_retrieve or again is not None
     prompt_embedding = None
     original_context = classification.context_reliance
     summary_exists = db.query(ConversationSummary.conversation_id).filter_by(
@@ -160,13 +170,16 @@ def prepare_memory_context(*, db, classifier, classification, conversation_id,
     orchestrator.set_budget_from_turn_count(
         turn_count, total_tokens=total_tokens, classification=classification,
         total_budget=total_budget)
+    if again is not None:
+        orchestrator.max_retrieval_tokens = _room_again(base_prompt.ledger, orchestrator.max_retrieval_tokens)
     final_recent = getattr(orchestrator, "recent_token_budget", recent_budget)
     shown = _shown_recent_rows(base_prompt if final_recent == recent_budget else assemble([], final_recent),
                                getattr(orchestrator, "max_retrieval_tokens", None))
     fragments = orchestrator.retrieve(
         classification=classification, conversation_id=str(conversation_id),
         prompt_embedding=embedding(), scope=scope, defer_exposure=True,
-        **({"exclude_rows": shown} if shown else {}))
+        **({"exclude_rows": shown} if shown else {}),
+        **({"also": [(words, classifier.embedder.encode(words, convert_to_tensor=False).tolist()) for words in again]} if again else {}))
     if settings.retrieval_evidence_order == "conversation" and fragments:
         fragments = conversation_order(db, fragments)
     prepared = assemble(fragments, final_recent)

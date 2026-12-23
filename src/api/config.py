@@ -40,6 +40,8 @@ class Settings(BaseSettings):
     # LongMemEval's 146 refused questions 26 → 113 correct; the proof judge kept as the other mode.
     memory_source_rescue_mode: Literal["proof", "reranker"] = "reranker"
     memory_source_rescue_min_score: float = Field(default=0.0, allow_inf_nan=False)
+    look_again_enabled: bool = True       # the answering model may ask for one more, wider search when what is asked is not in what it was given
+    look_again_room: float = Field(default=2.0, ge=1.0, le=8.0)      # tokens of memory in that second look, as a multiple of the first
     notice_not_true: bool = True          # after each exchange, ask the background model whether the reply said something ICE used is not true (any more)
     notice_not_true_memories: int = Field(default=12, ge=1, le=40)   # how many of the best-fitting memories it judges
     memory_source_gate_model: str = "gemma4:e4b"
