@@ -77,6 +77,8 @@ JOBS: dict[str, JobSpec] = {
     # Standalone fact extraction (user_control's bookmark endpoint) — the
     # normal path is the direct call inside post_flight.
     "facts_extract":           JobSpec("src.workers.fact_extractor:extract_facts", "gpu"),
+    # Did the person say that something used, or the answer before, is not true? Chained after post_flight, so new facts are written first.
+    "said_not_true":           JobSpec("src.workers.not_true:notice", "gpu"),
     "chunk_pending_documents": JobSpec("src.workers.document_chunker:run_pending_documents", "gpu", needs_db=True),
     "write_pending_pieces":    JobSpec("src.memory.pieces:run_pending_pieces", "gpu", needs_db=True),
     "cluster_assignment":      JobSpec("src.workers.clustering:run_cluster_assignment", "gpu", needs_db=True),
@@ -118,6 +120,7 @@ JOBS: dict[str, JobSpec] = {
 # What each job is, in words an app can show.
 ABOUT = {
     "post_flight": "Learning from your last messages", "facts_extract": "Writing facts from a pinned message",
+    "said_not_true": "Checking if you said something was not true",
     "chunk_pending_documents": "Cutting documents into passages", "write_pending_pieces": "Making exchanges searchable piece by piece",
     "cluster_assignment": "Sorting chats by subject", "cluster_merge": "Joining subjects that are the same",
     "decay_episodic": "Keeping the strength of old exchanges", "decay_codex": "Keeping the strength of facts",

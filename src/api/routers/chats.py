@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from src.api import client_chat, stopping
 from src.api.db import get_db
 from src.api.routers.adapter import service_errors
-from src.services import chat_memory, chats, clusters
+from src.services import chat_memory, chats, clusters, feedback
 
 router = APIRouter(prefix="/chats", tags=["chats"])
 
@@ -42,6 +42,44 @@ def list_chats(limit: int = 50, offset: int = 0, search: str = "", db: Session =
 def subjects(search: str = "", chat_id: str = "", limit: int = 50, offset: int = 0, db: Session = Depends(get_db)):
     with service_errors():
         return clusters.list_subjects(db, search, chat_id, limit, offset)
+
+
+class Rating(BaseModel):
+    verdict: str                             # good | wrong | changed | none (takes it back)
+    note: str = ""                           # what is true instead, or why
+
+
+@router.get("/ratings")
+def ratings(chat_id: str = "", db: Session = Depends(get_db)):
+    """What the person said about answers and memories."""
+    with service_errors():
+        return feedback.listed(db, chat_id)
+
+
+@router.get("/said-not-true")
+def said_not_true(limit: int = 50, db: Session = Depends(get_db)):
+    """What ICE took out of use because of something the person wrote; POST /user-control/review-queue/{id}/undo takes it back."""
+    with service_errors():
+        return feedback.noticed(db, limit)
+
+
+@router.put("/messages/{message_id}/rating")
+def rate(message_id: str, body: Rating, db: Session = Depends(get_db)):
+    with service_errors():
+        return feedback.rate(db, message_id, body.verdict, body.note)
+
+
+@router.delete("/{chat_id}/uses/{memory_id}")
+def not_here(chat_id: str, memory_id: str, db: Session = Depends(get_db)):
+    """Do not use this memory in this chat; other chats still may."""
+    with service_errors():
+        return feedback.not_here(db, chat_id, memory_id)
+
+
+@router.put("/{chat_id}/uses/{memory_id}")
+def here_again(chat_id: str, memory_id: str, db: Session = Depends(get_db)):
+    with service_errors():
+        return feedback.not_here(db, chat_id, memory_id, undo=True)
 
 
 @router.get("/{chat_id}/memory")

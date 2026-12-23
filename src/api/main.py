@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from src.api import client_chat, stopping
-from src.api.answers import collect, only_the_answer, used_memories
+from src.api.answers import about_the_search, collect, only_the_answer, used_memories
 from src.api.chat_commands import command_sse_stream, is_command, try_handle
 from src.api.config import settings
 from src.api.context_ledger import effective_memory_budget
@@ -404,6 +404,7 @@ async def store_exchange(correlation_id: str, user_message: str, full_assistant_
                 conversation_id=str(conversation_id),
                 model_used=model_used,
             )
+            core.runtime.enqueue("said_not_true", message_id=str(turn.id))
             if session_started:
                 # The "new sitting" work-unit: cluster freshening + an
                 # immediate overdue pass (decay catch-up rides the ledger).
@@ -705,7 +706,8 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     episodic_frags = [f for f in fragments if f.source_type == "episodic"]
     procedural_frags = [f for f in fragments if f.source_type == "procedural"]
     await asyncio.to_thread(record_graph_access, db, fragments, stage="prompt_prepared")
-    memories = await asyncio.to_thread(used_memories, db, fragments)
+    memories = await asyncio.to_thread(used_memories, db, fragments, user_message)
+    search = about_the_search(memory, fragments)
 
     log.info("prompt_measured", prompt_tokens=prompt_tokens,
              total_budget=total_budget, model=model_name,
@@ -721,7 +723,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     )
 
     if only_memory:
-        return JSONResponse({"conversation_id": str(conversation_id), "text": memory_text(messages, bool(fragments)), "memories": memories,
+        return JSONResponse({"conversation_id": str(conversation_id), "text": memory_text(messages, bool(fragments)), "memories": memories, "search": search,
                              "private": is_private_conversation})
 
     # (Model selection happens above, before budgeting/retrieval — C16.)
@@ -783,7 +785,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         })
 
         # SSE: the memories themselves, as the prompt holds them
-        yield sse_event("memories", {"conversation_id": str(conversation_id), "memories": memories})
+        yield sse_event("memories", {"conversation_id": str(conversation_id), "memories": memories, "search": search})
 
         # SSE: generating
         yield sse_event("generating", {"model": model_to_use, "where": answers_where, "server": other.server if other else None})

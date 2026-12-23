@@ -117,6 +117,9 @@ def undo(db: Session, item_id: str) -> dict:
         if not restored:
             raise ConflictError("the old decision is no longer superseded by this one; nothing to undo")
         result = {"decision": content.get("old_id"), "current": True}
+    elif item.item_type == "said_not_true":
+        from src.services.feedback import undo_noticed
+        result = undo_noticed(db, content)
     elif item.item_type == "entity_merge" and content.get("merge_event_id"):
         from src.workers.codex_ops import unmerge_entities
         result = unmerge_entities(db, content["merge_event_id"])

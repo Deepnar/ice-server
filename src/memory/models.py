@@ -682,6 +682,21 @@ class CuratedLabel(Base):
     schema_version = Column(Integer, nullable=False, default=1, server_default="1")
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
+
+class Feedback(Base):
+    """What the person said about an answer or a memory (src/memory/feedback.py says what each verdict changes)."""
+    __tablename__ = "feedback"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id = Column(UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)   # where it was said
+    message_id = Column(UUID(as_uuid=True), nullable=True, index=True)     # the exchange it is about; no foreign key: an archived one has moved
+    fact_id = Column(UUID(as_uuid=True), ForeignKey("codex_facts.id", ondelete="CASCADE"), nullable=True)
+    verdict = Column(Text, nullable=False)                                 # good | wrong | changed | not_here
+    note = Column(Text, nullable=False, default="", server_default="")     # what is true instead, or why
+    noticed_by_ice = Column(Boolean, nullable=False, default=False, server_default="false")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class ReviewQueue(Base):
     __tablename__ = "review_queue"
 

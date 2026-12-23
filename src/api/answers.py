@@ -1,11 +1,13 @@
 """An answer in the shape an app asked for, and the memories it was given."""
 import inspect
 import json
+import math
 import time
 import uuid
 from contextlib import aclosing
 
-from src.memory.models import EpisodicMemory
+from src.memory.models import Conversation, EpisodicMemory
+from src.retrieval.orchestrator import HybridRetrievalOrchestrator
 
 SHOWN = 600                                      # characters of each memory kept beside an answer
 
@@ -63,10 +65,37 @@ async def collect(chunks, model: str) -> dict:
             **({"usage": usage} if usage else {})}
 
 
-def used_memories(db, fragments) -> list:
-    """What the prompt holds, in its order: the kind of memory, its words, the chat it came from and when it was said."""
-    ids = {f.source_batch_id for f in fragments if f.source_type == "episodic" and f.source_batch_id}
-    when = dict(db.query(EpisodicMemory.id, EpisodicMemory.timestamp).filter(EpisodicMemory.id.in_(ids)).all()) if ids else {}
-    when = {str(k): v.isoformat() for k, v in when.items() if v}
-    return [dict(kind=f.source_type, text=f.text[:SHOWN], cut=len(f.text) > SHOWN, conversation_id=str(f.conversation_id) if f.conversation_id else None,
-                 when=when.get(str(f.source_batch_id))) for f in fragments]
+FOUND_BY = {"bm25": "words", "vector": "meaning", "chunks": "meaning", "cold": "archive", "fallback": "meaning", "procedural": "habit", "batch_summary": "summary"}
+
+
+def used_memories(db, fragments, question: str = "") -> list:
+    """What the prompt holds, in its order, and why each piece is there.
+
+    `found_by`: the searches that brought it: words, meaning, name (someone or something the question names), archive, habit, summary. `shared_words`: the
+    question's words it holds. `place`: 1 for the piece that fits the question best. `fit`: the reranker's own estimate that it helps, 0 to 1; none when the
+    reranker did not read. `said_in`: where it was said, so an app can open it.
+    """
+    rows = {str(r) for f in fragments for r in (f.fact_source_row_ids or ((f.source_batch_id,) if f.source_type == "episodic" and f.source_batch_id else ()))}
+    said = {str(i): dict(message=str(i), chat=str(c), title=title, when=at.isoformat() if at else None) for i, c, title, at in
+            db.query(EpisodicMemory.id, EpisodicMemory.conversation_id, Conversation.title, EpisodicMemory.timestamp)
+            .outerjoin(Conversation, Conversation.id == EpisodicMemory.conversation_id).filter(EpisodicMemory.id.in_(rows)).all()} if rows else {}
+    place = {id(f): n for n, f in enumerate(sorted(fragments, key=lambda f: -f.score), 1)}
+    asked, out = HybridRetrievalOrchestrator._extract_prompt_keywords(question or ""), []
+    for f in fragments:
+        source = sorted((said[r] for r in map(str, f.fact_source_row_ids or (f.source_batch_id,)) if r in said), key=lambda s: s["when"] or "")
+        found = f.found_by or [FOUND_BY.get(leg, leg) for leg in (f.leg or "").split("+") if leg]
+        out.append(dict(id=(f.origin_fact_ids or (f.source_batch_id,))[0], kind=f.source_type, text=f.text[:SHOWN], cut=len(f.text) > SHOWN,
+                        conversation_id=str(f.conversation_id) if f.conversation_id else None, when=source[0]["when"] if source else None,
+                        found_by=list(dict.fromkeys(found)), shared_words=sorted(asked & HybridRetrievalOrchestrator._extract_prompt_keywords(f.text)),
+                        place=place[id(f)], fit=round(1 / (1 + math.exp(-f.fit)), 3) if f.fit is not None else None, said_in=source[:5]))
+    return out
+
+
+def about_the_search(memory, fragments) -> dict:
+    """Whether memory was looked in for this message, what came of it, and in plain words why nothing was used when nothing was."""
+    search = memory.search or {}
+    why = (None if fragments else "It reads as a message that needs no memory." if memory.action == "keep" and not memory.retrieve
+           else "The question and what must go with it fill the model's memory." if memory.action == "required_overflow"
+           else "Something was found, but nothing that fits the question well enough." if search.get("found") else "Nothing was found in what this chat may use.")
+    return dict(looked=bool(memory.retrieve or memory.search), found=search.get("found", 0), read=search.get("read", 0), given=len(fragments),
+                tokens=sum(f.token_count for f in fragments), why_none=why)

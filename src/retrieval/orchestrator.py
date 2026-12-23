@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from src.api.config import settings
 from src.classifier.schemas import ClassificationResult
+from src.memory.feedback import disowned_facts, left_out, with_marks
 from src.memory.conversation_notes import indexed_parts, note_matches, render_note
 from src.memory.models import (
     BatchNote,
@@ -114,6 +115,9 @@ class ContextFragment:
     origin_fact_ids: tuple = ()
     # What the reranker reads in place of `text`: the exchange's nearest pieces. `text` still goes to the model whole.
     rerank_text: Optional[str] = None
+    # A fact's own searches that found it ("words", "meaning", "name"): the other kinds say it by `leg`.
+    found_by: tuple = ()
+    fit: Optional[float] = None         # what the reranker gave it (log-odds of "relevant"), before any bonus; None when it did not read it
 
 # G9 (2026-08-08): every tunable number in this module moved to settings, so
 # Z1 can sweep it without editing code. What remains here are label SETS —
@@ -173,6 +177,8 @@ _SOURCE_ROWS = """
 """
 
 class HybridRetrievalOrchestrator:
+    _left_out = frozenset()       # messages and facts the person does not want in this chat; retrieve() sets it
+
     def __init__(self, db: Session, embedder):
         self.db = db
         self.embedder = embedder
@@ -401,7 +407,8 @@ class HybridRetrievalOrchestrator:
             self._leg_degraded("representation.guard_ner", exc)
         return terms
 
-    def _extract_prompt_keywords(self, prompt_text):
+    @staticmethod
+    def _extract_prompt_keywords(prompt_text):
         words = set(re.sub(r'[^\w\s]', ' ', prompt_text).lower().split())
         common = {"the","is","of","and","a","to","in","that","it","for","was","on","are",
                   "with","what","when","where","who","how","i","you","me","my","we","our",
@@ -505,6 +512,7 @@ class HybridRetrievalOrchestrator:
         # Episodic rows the prompt's recent window already shows (memory_preparation
         # decides when that is safe); they are dropped after fusion on every path.
         self._exclude_rows = frozenset(str(r) for r in (exclude_rows or ()))
+        self._left_out = left_out(self.db, conversation_id)
         # The retrieve/no-retrieve decision is now made upstream in one place
         # (B2 plus optional source refinement) — the caller sets
         # context_reliance before a normal or provisional search. The
@@ -537,7 +545,7 @@ class HybridRetrievalOrchestrator:
             logger.info("wide_net_fallback_triggered",
                         topic_confidence=round(topic_conf, 3),
                         intent_confidence=round(intent_conf, 3))
-            final = self._wide_net_fallback(classification, prompt_embedding, conversation_id, scope)
+            final = with_marks(self.db, self._wide_net_fallback(classification, prompt_embedding, conversation_id, scope))
             if not defer_exposure:
                 self.record_exposure(final)
             return final
@@ -683,12 +691,18 @@ class HybridRetrievalOrchestrator:
         # the configured score, not score+0.15).
         if not defer_exposure:
             self._resurrect_cold_hits(final)
+        final = with_marks(self.db, final)
 
         return final
 
     def _without_shown(self, fragments):
         """Drop episodic fragments (raw, summary or chunk) of rows the prompt's recent
-        window already shows; the budget then goes to memory not in the prompt."""
+        window already shows; the budget then goes to memory not in the prompt. Also what
+        the person took out: a memory "not for this chat", and a fact only answers they called untrue say."""
+        facts = {i for f in fragments for i in f.origin_fact_ids}
+        out = self._left_out | (disowned_facts(self.db, facts) if facts else set())
+        if out:
+            fragments = [f for f in fragments if not (set(f.origin_fact_ids) & out or (f.source_type == "episodic" and str(f.source_batch_id) in out))]
         if not self._exclude_rows:
             return fragments
         kept = [f for f in fragments if not (f.source_type == "episodic"
@@ -1476,6 +1490,7 @@ class HybridRetrievalOrchestrator:
                         bindparam("embedding", type_=PgVector))
                 channels.append(list(self.db.execute(
                     semantic, {**params, "embedding": prompt_embedding}).scalars()))
+            how = ["words", "meaning"][:len(channels)]
             matched = self._facts_entities(prompt)
             code_anchors = self._code_graph_anchors(matched)
             matched = [e for e in matched if getattr(e, "source", None) in (None, "conversation")]
@@ -1484,10 +1499,12 @@ class HybridRetrievalOrchestrator:
                     AND f.id IN (SELECT fact_id FROM codex_fact_entities WHERE entity_id = ANY(:ents))
                     ORDER BY f.support_count DESC, f.mentioned_at DESC, f.id LIMIT :limit"""),
                     {**params, "ents": [e.id for e in matched]}).scalars()))
-            scores = {}
-            for channel in channels:
+                how.append("name")
+            scores, found_by = {}, defaultdict(list)
+            for name, channel in zip(how, channels, strict=True):
                 for rank, ident in enumerate(channel, 1):
                     scores[ident] = scores.get(ident, 0.0) + 1.0 / (settings.retrieval_rrf_k + rank)
+                    found_by[ident].append(name)
             chosen = sorted(scores, key=lambda k: (-scores[k], str(k)))[:limit]
             if not chosen:
                 return code_anchors
@@ -1519,7 +1536,7 @@ class HybridRetrievalOrchestrator:
                     rendered, "codex", scores[ident], count_tokens(rendered), leg="facts",
                     origin_batch_ids=tuple(sorted({b for _, b in rows})),
                     fact_source_row_ids=tuple(sorted({r for r, _ in rows})),
-                    origin_fact_ids=(str(ident),),
+                    origin_fact_ids=(str(ident),), found_by=tuple(found_by[ident]),
                     stored_artifact_ids=(("codex_facts", str(ident)),)))
             return code_anchors + fragments
         except Exception as exc:
@@ -1609,6 +1626,7 @@ class HybridRetrievalOrchestrator:
         short = {f.rerank_text for f in fused if f.rerank_text}
         fused, reranked = rerank(self._rerank_query(prompt, conversation_id), fused, scorer=scorer)
         self.last_rerank_top = max(scored) if reranked and scored else None
+        self.last_search = {"found": len(fused), "read": min(len(fused), settings.retrieval_rerank_candidates) if reranked else 0}
         return fused, reranked
 
     def _nearest_pieces(self, prompt, fragments):

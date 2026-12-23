@@ -25,6 +25,7 @@ class PreparedMemory:
     action: str
     source_checked: bool = False
     rescue_score: float = None    # the reranker rescue's best score, admitted or not (R10)
+    search: dict = None           # how many were found and read; None when nothing was looked for
 
 
 def _source_rows(fragment):
@@ -185,7 +186,7 @@ def prepare_memory_context(*, db, classifier, classification, conversation_id,
             else:
                 logger.info("memory_source_rescue_withheld", candidates=len(fragments), bar=bar,
                             best_score=rescue_score, reason="below_bar" if fragments else "nothing_retrieved")
-            return PreparedMemory(base_prompt, [], False, "rescue_withheld", source_checked, rescue_score)
+            return PreparedMemory(base_prompt, [], False, "rescue_withheld", source_checked, rescue_score, getattr(orchestrator, "last_search", None))
     elif action == "rescue":
         supported = False
         framed = None
@@ -216,4 +217,4 @@ def prepare_memory_context(*, db, classifier, classification, conversation_id,
     logger.info("memory_source_refinement", action=action,
                 base_retrieve=base_retrieve, retrieve=True,
                 candidates=len(fragments), admitted=len(selected), rescue_score=rescue_score)
-    return PreparedMemory(prepared, selected, True, action, source_checked, rescue_score)
+    return PreparedMemory(prepared, selected, True, action, source_checked, rescue_score, getattr(orchestrator, "last_search", None))

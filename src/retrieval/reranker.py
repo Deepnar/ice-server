@@ -312,7 +312,7 @@ def rerank(query, fragments, scorer=None):
             floor = min(output[i].score for i in again)
             output = [replace(f, score=min(f.score, floor)) if f.rerank_text and i not in again else f for i, f in enumerate(output)]
             output.sort(key=lambda f: f.score, reverse=True)
-        output = [replace(f, rerank_text=None) if f.rerank_text else f for f in output]
+        output = [replace(f, rerank_text=None, fit=f.score) for f in output]
         output.extend(unscored)
         kept = []
         if settings.retrieval_rerank_keep_unranked and settings.retrieval_rerank_min_score is None:

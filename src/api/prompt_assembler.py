@@ -39,6 +39,7 @@ import structlog
 from sqlalchemy.orm import Session
 
 from src.api.config import settings
+from src.memory.feedback import marks
 from src.memory.conversation_notes import indexed_parts, render_note, select_note_options
 from src.memory.models import (
     Conversation,
@@ -287,6 +288,7 @@ def get_recent_turns(
     max_turn_frac = float(getattr(settings, "recent_window_max_turn_frac", 0.35))
     per_turn_cap = max(64, int(max_tokens * max_turn_frac))
 
+    said = marks(db_session, [getattr(t, "id", None) for t in turns])
     pairs, pair_receipts, used = [], [], 0
     for t in turns:                              # newest first
         text, summary, abstract = choose_representation(t)
@@ -306,6 +308,8 @@ def get_recent_turns(
             # Legacy presentation compatibility; never verification of authorship.
             user_part, assistant_part = _split_pair(text)
         user_part = source_stamp(t) + user_part
+        if assistant_part is not None and str(getattr(t, "id", "")) in said:
+            assistant_part = f"{assistant_part}\n{said[str(t.id)]}"
         share = min(per_turn_cap, max(64, max_tokens - used))
         if assistant_part is not None:
             user_budget, assistant_budget = share // 2, share - share // 2
