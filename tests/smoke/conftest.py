@@ -18,7 +18,7 @@ import pytest
 # Repo root on sys.path (same convention as the standalone tests/ scripts).
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
-DATABASE = re.compile(r"ICE_TEST_DATABASE|SessionLocal() as|disposable_database|empty_replay_database")
+DATABASE = re.compile(r"ICE_TEST_DATABASE|SessionLocal\(\)|disposable_database|empty_replay_database")
 
 
 def pytest_configure(config):
