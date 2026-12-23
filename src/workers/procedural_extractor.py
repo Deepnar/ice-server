@@ -164,6 +164,8 @@ def extract_procedural(batch_id: str, model_used: str = ""):
             db.query(EpisodicMemory)
             .filter(EpisodicMemory.session_id == turn.session_id,
                     EpisodicMemory.conversation_id == turn.conversation_id,
+                    # The sitting as it was when this exchange ended: an import stores the later ones before this runs.
+                    EpisodicMemory.timestamp <= turn.timestamp,
                     EpisodicMemory.is_private == False,  # noqa: E712
                     EpisodicMemory.is_document == False)  # noqa: E712
             .order_by(EpisodicMemory.timestamp)

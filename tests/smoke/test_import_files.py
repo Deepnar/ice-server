@@ -144,3 +144,130 @@ def test_an_app_sends_the_zip_and_the_chats_are_there_with_their_names(empty_rep
         assert db.query(EpisodicMemory).count() == 3
     bad = client.post("/upload/import", params=dict(filename="a.zip"), content=Path(pack(tmp_path, {"a.json": "{}"}, "b.zip")).read_bytes())
     assert bad.status_code == 400 and "No chats ICE can read" in bad.text
+
+
+# ── the replay: everything findable first, then learned from, and nothing lost on the way ──
+
+@pytest.fixture
+def replay(empty_replay_database, monkeypatch):
+    """The engine with its real storing and a stand-in for the learning that says what it saw."""
+    from datetime import timedelta
+
+    from src.api import db as database
+    from src.memory.models import EpisodicMemory, IdempotencyKey, ImportRun
+    from src.workers import post_flight
+    from src.workers.idempotency import job_key
+    db, seen = database.SessionLocal(), []
+    monkeypatch.setattr("src.workers.clustering.run_cluster_assignment", lambda *_a, **_k: None)
+    monkeypatch.setattr("src.workers.conversation_summary.run_conversation_summaries", lambda *_a, **_k: None)
+    monkeypatch.setattr("src.workers.batch_summarizer.batch_summarize", lambda *_a, **_k: None)
+
+    clock = [0]                         # one tick for storing an exchange, one for learning from it
+    monkeypatch.setattr(importer, "time", type("T", (), {"monotonic": lambda: clock[0], "sleep": lambda _s: None}))
+
+    def encode(*_a, **_k):
+        clock[0] += 1
+        return [1.0] + [0.0] * 1023
+
+    def learn(batch_id, prompt, **_k):
+        clock[0] += 1
+        seen.append((prompt, db.query(EpisodicMemory).count()))
+        db.add(IdempotencyKey(key=job_key("post_flight", batch_id)))
+        db.commit()
+    monkeypatch.setattr(post_flight, "evaluate_turn", learn)
+    start = datetime(2026, 5, 1, tzinfo=timezone.utc)
+    chats = [formats.NormalizedConversation("test", f"c{c}", f"Chat {c}", [formats.NormalizedTurn(role, f"{role} {c}.{i}", start + timedelta(days=c, minutes=i))
+             for i in range(3) for role in ("user", "assistant")]) for c in range(2)]
+    run = ImportRun(source_path="x", source_format="zip", policy="hybrid", total_conversations=2, total_turns=6)
+    db.add(run)
+    db.commit()
+
+    def go(**more):
+        report = importer.import_conversations(db, None, chats, run_id=run.id, embedder=type("E", (), {"encode": encode})(), **{k: clock[0] + v for k, v in more.items()})
+        db.refresh(run)
+        return report
+    yield go, seen, run, db, learn
+    db.close()
+
+
+def test_everything_is_stored_before_anything_is_learned_and_the_order_stays(replay):
+    go, seen, run, *_ = replay
+    assert go()["complete"] and run.done_turns == 6 and run.done_conversations == 2
+    assert seen == [(f"user {c}.{i}", 6) for c in range(2) for i in range(3)]
+
+
+def test_progress_goes_on_over_the_slices_and_nothing_is_learned_twice(replay):
+    go, seen, run, *_ = replay
+    done = [run.done_turns]
+    while not go(deadline=1)["complete"]:       # room for two exchanges a slice
+        done.append(run.done_turns)
+        assert len(done) < 12
+    done.append(run.done_turns)
+    assert done == sorted(done) and done[-1] == 6 and {2, 4} <= set(done)
+    assert [p for p, _ in seen] == [f"user {c}.{i}" for c in range(2) for i in range(3)] and run.skipped_conversations == 0
+
+
+def test_a_person_coming_back_stops_it_without_losing_the_exchange(replay, monkeypatch):
+    from src.workers import post_flight
+    from src.workers.runtime import JobYielded
+    go, seen, run, _, learn = replay
+    calls = []
+
+    def back(prompt, **more):
+        calls.append(prompt)
+        if len(calls) == 2:
+            raise JobYielded("user returned")
+        learn(prompt=prompt, **more)
+    monkeypatch.setattr(post_flight, "evaluate_turn", back)
+    with pytest.raises(JobYielded):
+        go()
+    assert run.failed_turns == 0 and go()["complete"]
+    assert run.done_turns == 6 and run.failed_turns == 0 and [p for p, _ in seen] == [f"user {c}.{i}" for c in range(2) for i in range(3)]
+
+
+def test_habits_are_read_from_the_sitting_as_it_was(replay, monkeypatch):
+    from src.api import db as database
+    from src.memory.models import EpisodicMemory
+    from src.workers import procedural_extractor as habits
+    go, _, _, db, _ = replay
+    go()
+    monkeypatch.setattr(settings, "procedural_min_session_turns", 3)
+    monkeypatch.setattr(habits, "SessionLocal", database.SessionLocal)
+    said = []
+    monkeypatch.setattr(habits.logger, "bind", lambda **_k: type("L", (), {n: lambda _s, event, _n=n, **k: said.append((event, k.get("turns"))) for n in ("info", "warning", "error")})())
+    first, second, _third = db.query(EpisodicMemory).order_by(EpisodicMemory.timestamp).limit(3).all()
+    for turn in (first, second):
+        habits.extract_procedural(str(turn.batch_id))
+    assert said == [("procedural_session_too_short", 1), ("procedural_session_too_short", 2)]
+
+
+def test_only_the_chosen_chats_come_in(empty_replay_database, tmp_path):
+    from src.api import db as database
+    from src.memory.models import ImportRun
+    from src.services import ingestion
+    from src.services.errors import ValidationError
+    path = pack(tmp_path, {"a/My Activity.html": PAGE, "conversations.json": (FIXTURES / "claude_export.json").read_text()})
+    sent = []
+    runtime = type("R", (), {"enqueue": lambda _s, name, **k: sent.append((name, k))})()
+    with database.SessionLocal() as db:
+        chats = ingestion.start_import(db, path, dry_run=True)["chats"]
+        assert [(c["title"], c["exchanges"]) for c in chats] == [("Hello", 2), ("And the second?", 1), ("zetaconv", 2)] and all(c["from"] <= c["to"] for c in chats)
+        run = ingestion.start_import(db, path, only=[chats[1]["key"]], runtime=runtime)
+        assert run["total_conversations"] == run["total_turns"] == 1 and sent[0][0] == "import_replay"
+        kept = db.query(ImportRun).one()
+        assert [c.title for c in importer._build_source(kept.source_path, kept.source_format, kept.report["only"])[0]] == ["And the second?"]
+        with pytest.raises(ValidationError, match="1 of the chosen"):
+            ingestion.start_import(db, path, only=["gemini:never"])
+
+
+def test_an_import_cut_off_by_a_restart_goes_on(empty_replay_database):
+    from src.api import db as database
+    from src.memory.models import ImportRun
+    from src.workers.recovery import requeue_unprocessed
+    with database.SessionLocal() as db:
+        db.add_all([ImportRun(source_path="x", source_format="zip", policy="hybrid", status=s) for s in ("running", "completed")])
+        db.commit()
+        wanted = str(db.query(ImportRun.id).filter_by(status="running").scalar())
+    sent = []
+    requeue_unprocessed(database.SessionLocal, type("R", (), {"enqueue": lambda _s, name, **k: sent.append((name, k["import_id"]))})())
+    assert sent == [("import_replay", wanted)]

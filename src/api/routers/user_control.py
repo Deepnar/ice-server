@@ -63,6 +63,7 @@ class ImportRequest(BaseModel):
     source_path: str
     policy: str = "hybrid"
     dry_run: bool = False
+    only: Optional[list[str]] = None        # the `key` of each chat to import, from the preview
 
 class DocumentRequest(BaseModel):
     # Exactly one of path / blob. `kind` is the user's explicit
@@ -208,7 +209,7 @@ def start_import(body: ImportRequest, db: Session = Depends(get_db)):
         runtime = core.runtime if core is not None else None
         classifier = core.classifier if core is not None else None
         return ingestion_svc.start_import(
-            db, body.source_path, body.policy, dry_run=body.dry_run,
+            db, body.source_path, body.policy, dry_run=body.dry_run, only=body.only,
             runtime=runtime, classifier=classifier)
 
 

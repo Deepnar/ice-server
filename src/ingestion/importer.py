@@ -166,9 +166,15 @@ def import_conversations(db, runtime, source: Iterable, policy: str = "hybrid",
     already-created conversation instead of the provider-derived uuid5 — how a
     pasted chat log becomes a ghost conversation the document registry owns.
     Single-source only; with several conversations they would collide.
+
+    ⚑ Two passes. Every exchange is stored first (tens of milliseconds each), so
+    all of it can be searched and continued within minutes; what is learned from
+    them (several seconds each) follows in the same order as before. A job that
+    looks at an exchange's neighbours must not look at later ones: they are there now.
     """
     from src.ingestion.formats import content_hash
     from src.workers.post_flight import evaluate_turn
+    from src.workers.runtime import JobYielded
 
     if policy not in POLICIES:
         raise ValueError(f"unknown decay policy '{policy}' — one of {POLICIES}")
@@ -181,73 +187,91 @@ def import_conversations(db, runtime, source: Iterable, policy: str = "hybrid",
         "complete": True, "touched_conversation_ids": [],
     }
 
-    already = {row[0] for row in db.execute(sql_text(
-        "SELECT content_hash FROM import_conversations")).fetchall()}
+    already = dict(db.execute(sql_text("SELECT content_hash, import_id FROM import_conversations")).fetchall())
+    failed_before = (db.get(ImportRun, run_id).failed_turns or 0) if run_id is not None else 0
 
+    def out_of_time() -> bool:
+        return deadline is not None and time.monotonic() > deadline
+
+    def let_the_user_first() -> None:
+        # Never store or evaluate while an answer is being written.
+        while runtime is not None and runtime.generation_in_flight:
+            time.sleep(0.5)
+
+    def progress(within: int = 0) -> None:
+        if run_id is not None:
+            _bump_run(db, run_id, report, within, failed_before)
+
+    work = []
     for conv in source:
-        if deadline is not None and time.monotonic() > deadline:
-            report["complete"] = False
-            break
-
         chash = content_hash(conv)
         if chash in already:
-            report["skipped_conversations"] += 1
+            # Done in an earlier slice of this same run: neither skipped nor new.
+            report["skipped_conversations"] += run_id is None or already[chash] != run_id
             continue
-        if not conv.turns:
-            report["skipped_conversations"] += 1
-            continue
-
-        conv_id = (conversation_id_override if conversation_id_override
-                   else uuid.uuid5(NS_ICE_IMPORT,
-                                   f"{conv.provider}:{conv.source_id}"))
         pairs, skipped_leading = _merge_and_pair(conv.turns)
-        report["leading_assistant_skipped"] += skipped_leading
-        report["branch_messages_skipped"] += conv.branch_messages_skipped
-        if conv.ts_synthesized or conv.ts_synthetic:
-            report["ts_synthesized_conversations"] += 1
         if not pairs:
             report["skipped_conversations"] += 1
             continue
+        report["leading_assistant_skipped"] += skipped_leading
+        report["branch_messages_skipped"] += conv.branch_messages_skipped
+        report["ts_synthesized_conversations"] += bool(conv.ts_synthesized or conv.ts_synthetic)
+        conv_id = (conversation_id_override if conversation_id_override
+                   else uuid.uuid5(NS_ICE_IMPORT, f"{conv.provider}:{conv.source_id}"))
+        work.append((conv, chash, conv_id, pairs))
 
-        # Flush the parent conversation before its FK children (trap).
-        first_ts = pairs[0][0]["ts"] or now
-        if db.get(Conversation, conv_id) is None:
-            db.add(Conversation(id=conv_id, created_at=conv.created_at or first_ts,
+    def store(conv, conv_id, pairs, index) -> str:
+        """Store one exchange unless it is there; returns its key."""
+        user, assistant = pairs[index]
+        assistant_text = assistant["text"] if assistant else ""
+        idem = _turn_idempotency_key(conv_id, index, user["text"], assistant_text)
+        _store_turn(db, conv_id, user["text"], assistant_text, user["ts"] or pairs[0][0]["ts"] or now, idem, policy, now,
+                    "synthetic_raw_import" if conv.ts_synthetic else "original", classifier, embedder)
+        return idem
+
+    for conv, _, conv_id, pairs in work:
+        if db.get(Conversation, conv_id) is None:        # the parent before its FK children (trap)
+            db.add(Conversation(id=conv_id, created_at=conv.created_at or pairs[0][0]["ts"] or now,
                                 title=conv.title[:200] or None, memory_scope_type="auto"))
-            db.flush()
-
-        ts_prov = "synthetic_raw_import" if conv.ts_synthetic else "original"
-        history: list = []
-        n_stored = 0
-        for index, (user, assistant) in enumerate(pairs):
-            if runtime is not None:
-                # Yield to the user: never replay into the pipeline while a
-                # live chat stream's post-flight could be running.
-                while runtime.generation_in_flight:
-                    time.sleep(0.5)
-            assistant_text = assistant["text"] if assistant else ""
-            turn_ts = user["ts"] or first_ts
-            idem = _turn_idempotency_key(conv_id, index, user["text"], assistant_text)
-
+            db.commit()
+        for index in range(len(pairs)):
+            if out_of_time():
+                report["complete"] = False
+                progress()
+                return report
+            let_the_user_first()
             try:
-                stored = _store_turn(
-                    db, conv_id, user["text"], assistant_text, turn_ts, idem,
-                    policy, now, ts_prov, classifier, embedder)
-                if stored is not None:
-                    batch_id, prompt, response = stored
+                store(conv, conv_id, pairs, index)
+            except Exception as exc:      # tried again below, and counted there
+                db.rollback()
+                logger.warning("import_turn_not_stored_yet", conversation=conv.source_id, index=index, error=str(exc))
+        progress()
+
+    for conv, chash, conv_id, pairs in work:
+        for index, (user, assistant) in enumerate(pairs):
+            if out_of_time():
+                report["complete"] = False
+                progress(index)
+                return report
+            let_the_user_first()
+            try:
+                batch_id = _not_evaluated(db, store(conv, conv_id, pairs, index))
+                if batch_id is not None:
                     # The real post-flight chain (density/summary → codex →
                     # procedural → decision), one direct call per turn.
-                    evaluate_turn(batch_id=str(batch_id), prompt=prompt,
-                                  response=response, conversation_id=str(conv_id),
-                                  model_used="")
-                    n_stored += 1
+                    evaluate_turn(batch_id=str(batch_id), prompt=user["text"], response=assistant["text"] if assistant else "",
+                                  conversation_id=str(conv_id), model_used="")
                 report["turns"] += 1
+            except JobYielded:            # the person came back: the runtime runs this job again, from here
+                db.rollback()
+                progress(index)
+                raise
             except Exception as exc:      # one bad turn must not kill the run
                 db.rollback()
                 report["failed_turns"] += 1
                 logger.error("import_turn_failed", conversation=conv.source_id,
                              index=index, error=str(exc))
-            history.append(user["text"])
+            progress(index + 1)
 
         # Cluster the finished conversation (direct call, cpu lane logic).
         try:
@@ -261,19 +285,19 @@ def import_conversations(db, runtime, source: Iterable, policy: str = "hybrid",
         # boundary). A kill before here re-runs it; per-turn keys dedupe.
         db.add(ImportConversation(
             content_hash=chash, import_id=run_id,
-            conversation_id=conv_id, title=conv.title[:500], n_turns=n_stored))
+            conversation_id=conv_id, title=conv.title[:500], n_turns=len(pairs)))
         db.commit()
-        already.add(chash)
 
         report["conversations"] += 1
         report["touched_conversation_ids"].append(str(conv_id))
         logger.info("import_progress", conversation=conv.source_id,
-                    title=conv.title[:80], turns=n_stored,
+                    title=conv.title[:80], turns=len(pairs),
                     total_conversations=report["conversations"])
         if progress_cb is not None:
             progress_cb(report)
-        if run_id is not None:
-            _bump_run(db, run_id, report)
+        progress()
+
+    progress()
 
     # End-of-run summaries over exactly the touched conversations.
     if report["touched_conversation_ids"]:
@@ -353,14 +377,26 @@ def _lazy_embedder():
 
 # ── ImportRun bookkeeping ───────────────────────────────────────────────────
 
-def _bump_run(db, run_id, report) -> None:
+def _not_evaluated(db, idem: str) -> Optional[uuid.UUID]:
+    """The batch of a stored exchange that post-flight has not finished with, else None."""
+    from src.memory.models import IdempotencyKey
+    from src.workers.idempotency import job_key
+    batch_id = db.query(EpisodicMemory.batch_id).filter_by(idempotency_key=idem).scalar()
+    if batch_id is None or db.query(IdempotencyKey).filter_by(key=job_key("post_flight", batch_id)).first():
+        return None
+    return batch_id
+
+
+def _bump_run(db, run_id, report, within: int = 0, failed_before: int = 0) -> None:
+    """Progress of the whole run, not of this slice: finished conversations, plus `within` exchanges of the one in hand. Also the heartbeat."""
     run = db.get(ImportRun, run_id)
     if run is None:
         return
-    run.done_conversations = report["conversations"]
+    run.done_conversations, done = db.execute(sql_text(
+        "SELECT count(*), coalesce(sum(n_turns), 0) FROM import_conversations WHERE import_id = :i"), {"i": run_id}).one()
+    run.done_turns = done + within
     run.skipped_conversations = report["skipped_conversations"]
-    run.done_turns = report["turns"]
-    run.failed_turns = report["failed_turns"]
+    run.failed_turns = failed_before + report["failed_turns"]
     run.updated_at = datetime.now(timezone.utc)
     db.commit()
 
@@ -386,7 +422,7 @@ def run_import_replay(db, import_id: str, seq: int = 0) -> None:
         return
 
     try:
-        source, total = _build_source(run.source_path, run.source_format)
+        source, total = _build_source(run.source_path, run.source_format, (run.report or {}).get("only"))
     except Exception as exc:
         run.status = "failed"
         run.error = str(exc)[:1000]
@@ -406,7 +442,6 @@ def run_import_replay(db, import_id: str, seq: int = 0) -> None:
         # end-of-run summaries only fire on the FINAL slice (below)
         run_batch_summary=False, run_conversation_summary=False)
 
-    _bump_run(db, run.id, report)
     if report["complete"]:
         # Final slice: run the end-of-run summaries over everything imported.
         _finalize_run(db, run)
@@ -437,14 +472,21 @@ def _finalize_run(db, run) -> None:
                 conversations=run.done_conversations, turns=run.done_turns)
 
 
-def _build_source(path: str, fmt: str):
-    """(source iterable, total_turns) for a run's file. raw → F14 slicer."""
+def chat_key(conv) -> str:
+    """What an app sends back to say which chats to import."""
+    return f"{conv.provider}:{conv.source_id}"
+
+
+def _build_source(path: str, fmt: str, only: Optional[list] = None):
+    """(source iterable, total_turns) for a run's file. raw → F14 slicer. `only`: the chats a person picked."""
     from src.ingestion import formats
     if fmt == "raw":
         from src.ingestion.raw_slicer import slice_raw_file
         convs = slice_raw_file(path)
     else:
         _fmt, convs = formats.normalize_file(path, fmt)
+    if only is not None:
+        convs = [c for c in convs if chat_key(c) in set(only)]
     return convs, sum(len(_merge_and_pair(c.turns)[0]) for c in convs)      # exchanges, as the engine counts them
 
 

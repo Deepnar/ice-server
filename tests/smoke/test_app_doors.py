@@ -106,7 +106,7 @@ def test_a_sent_import_is_tried_first_and_then_kept_until_it_is_done(app, monkey
         "current_node": "b"}]
     sent = dict(content=json.dumps(export).encode(), params=dict(filename="conversations.json"))
     tried = client.post("/upload/import", content=sent["content"], params={**sent["params"], "dry_run": True})
-    assert tried.status_code == 200 and tried.json()["total_conversations"] == 1 and not list(uploads.FOLDER.iterdir())
+    assert tried.status_code == 200 and tried.json()["total_conversations"] == 1 and open(tried.json()["source_path"], "rb").read() == sent["content"]
     seen = {}
     monkeypatch.setattr(ingestion, "start_import", lambda _db, path, policy, **_k: seen.update(path=path, policy=policy) or {"status": "running"})
     assert client.post("/upload/import", **sent).json() == {"status": "running"}

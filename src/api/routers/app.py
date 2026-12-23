@@ -80,9 +80,7 @@ async def upload_import(request: Request, filename: str, policy: str = "hybrid",
         except BaseException:
             uploads.forget(path)
             raise
-        if dry_run:
-            uploads.forget(path)
-        return done
+        return done         # a tried file stays a day, so the chosen chats can be started from its source_path
 
 
 @router.get("/export")

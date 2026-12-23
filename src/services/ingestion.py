@@ -61,9 +61,10 @@ def _reap_stale(db: Session) -> None:
 
 
 def start_import(db: Session, source_path: str, policy: str = "hybrid",
-                 *, dry_run: bool = False, runtime=None, classifier=None) -> dict:
+                 *, dry_run: bool = False, runtime=None, classifier=None, only: Optional[list] = None) -> dict:
     """Validate + kick off an import. Returns the ImportRun dict (dry_run adds
-    a parse-only preview + cost estimate and creates NO run row).
+    a parse-only preview + cost estimate and creates NO run row). `only`: the
+    `key` of each chat to import, from the preview's list; None is all.
 
     One import at a time: a live `running` row (fresh heartbeat) raises
     ConflictError; a stale one is reaped first.
@@ -79,11 +80,13 @@ def start_import(db: Session, source_path: str, policy: str = "hybrid",
     # Parse/slice to count work + estimate cost (also the dry-run payload).
     try:
         fmt = formats.detect_format(source_path)
-        source, total_turns = importer._build_source(source_path, fmt)
+        source, total_turns = importer._build_source(source_path, fmt, only)
     except ValueError as exc:
         raise ValidationError(str(exc)) from None
     convs = list(source)
     total_convs = len(convs)
+    if only is not None and total_convs != len(set(only)):
+        raise ValidationError(f"{len(set(only)) - total_convs} of the chosen chats are not in this file")
     est = importer.estimate_seconds(total_turns)
     preview = {
         "source_format": fmt, "from": dict(Counter(c.provider for c in convs)), "policy": policy,
@@ -97,7 +100,9 @@ def start_import(db: Session, source_path: str, policy: str = "hybrid",
                 ("source_format", "policy", "total_conversations",
                  "total_turns", "estimate_seconds")})
     if dry_run:
-        return {"dry_run": True, **preview}
+        return {"dry_run": True, **preview, "source_path": source_path, "chats": [
+            {"key": importer.chat_key(c), "title": c.title, "exchanges": len(importer._merge_and_pair(c.turns)[0]),
+             "from": c.turns[0].ts and c.turns[0].ts.isoformat(), "to": c.turns[-1].ts and c.turns[-1].ts.isoformat()} for c in convs if c.turns]}
 
     _reap_stale(db)
     if db.query(ImportRun).filter(ImportRun.status == "running").first():
@@ -107,7 +112,7 @@ def start_import(db: Session, source_path: str, policy: str = "hybrid",
     run = ImportRun(
         source_path=source_path, source_format=fmt, policy=policy,
         kind="replay", status="running",
-        total_conversations=total_convs, total_turns=total_turns)
+        total_conversations=total_convs, total_turns=total_turns, report={"only": only} if only is not None else None)
     db.add(run)
     db.commit()
     run_id = run.id
@@ -121,7 +126,6 @@ def start_import(db: Session, source_path: str, policy: str = "hybrid",
         report = importer.import_conversations(
             db, None, convs, policy, run_id=run_id, classifier=classifier)
         run = db.get(ImportRun, run_id)
-        importer._bump_run(db, run_id, report)
         run.report = report
         run.status = "completed"
         run.finished_at = datetime.now(timezone.utc)
