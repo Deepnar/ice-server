@@ -98,6 +98,7 @@ def test_the_model_looks_again_and_the_person_gets_one_answer(asking):
     assert look_again.MARK in first[0]["content"] and look_again.MARK not in second[0]["content"]
     assert "looked in memory again, for: tabby; kitten." in second[0]["content"] and "The tabby is Biscuit." in json.dumps(second)
     row = asking.db.query(EpisodicMemory).one()
+    assert text.count(f'"message_id": "{row.id}"') == 2          # known to the app before it is kept
     assert row.raw_text == "User: What is my cat called?\n\nAssistant: Biscuit." and [m["text"] for m in row.memories_used] == ["The tabby is Biscuit."]
 
 

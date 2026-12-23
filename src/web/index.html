@@ -18,6 +18,7 @@ nav button, nav input { width: 100%; margin-bottom: .5rem; text-align: left; }
 #talk { overflow-y: auto; padding: 1.5rem max(1.25rem, calc(50% - 24rem)); }
 .me, .ice { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1rem; } .me { background: var(--mine); border-radius: .75rem; padding: .625rem .875rem; margin-left: 15%; }
 details { color: var(--soft); font-size: .875rem; margin: -.5rem 0 1.5rem; } details p { white-space: pre-wrap; overflow-wrap: anywhere; border-top: 1px solid var(--line); padding-top: .5rem; margin: .5rem 0; }
+small { display: block; } .act { font-size: .8125rem; padding: .125rem .5rem; margin: .25rem .375rem 0 0; }
 form { display: grid; grid-template-columns: 1fr auto; gap: .5rem; padding: .75rem max(1.25rem, calc(50% - 24rem)) 1rem; } textarea { resize: none; field-sizing: content; min-height: 2.75rem; max-height: 40dvh; }
 pre { white-space: pre-wrap; background: var(--side); border: 1px solid var(--line); border-radius: .5rem; padding: .625rem; margin: .25rem 0; } code, pre { font: .875em ui-monospace, monospace; }
 .note { color: var(--soft); } @media (max-width: 44rem) { body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } nav { max-height: 30dvh; border-right: 0; border-bottom: 1px solid var(--line); } main { min-height: 0; } }
@@ -39,11 +40,23 @@ function show(box, text) {
 const down = () => talk.scrollTop = talk.scrollHeight;
 const get = async (path, options) => { const r = await fetch(path, options); if (!r.ok) throw new Error((await r.text()).slice(0, 300) || r.status); return r.json(); };
 
-function used(memories) {
-  if (!memories?.length) return;
-  const box = talk.appendChild(el("details"));
-  box.append(el("summary", "", `${memories.length} ${memories.length === 1 ? "memory" : "memories"} used`));
-  for (const m of memories) box.append(el("p", "", (m.when ? new Date(m.when).toLocaleDateString() + "  " : "") + m.text.replace(/^(\[[^\]]*\] ?)+/, "") + (m.cut ? " …" : "")));
+const put = (path, body, method = "PUT") => get(path, { method, headers: { "Content-Type": "application/json" }, body: body && JSON.stringify(body) });
+const act = (label, does) => { const b = el("button", "act", label); b.type = "button"; b.onclick = async () => { try { const now = await does(); if (now) { b.textContent = now; b.disabled = true; } } catch (e) { b.textContent = "Did not work"; } }; return b; };
+const FOUND = { words: "the same words", meaning: "a similar meaning", name: "a name in your question", archive: "the archive", habit: "your habits", summary: "a summary" };
+const why = m => [m.found_by?.length && "Found by " + m.found_by.map(f => FOUND[f] ?? f).join(" and "), m.shared_words?.length && "shares: " + m.shared_words.join(", "), m.fit != null && `fits ${Math.round(m.fit * 100)}%`, m.said_in?.[0]?.title && "from “" + m.said_in[0].title + "”"].filter(Boolean).join(" · ");
+function used(memories, message, search, rating) {
+  const box = talk.appendChild(el("details")), n = memories?.length ?? 0;
+  box.append(el("summary", "", (n ? `${n} ${n === 1 ? "memory" : "memories"} used` : "No memory used") + (rating ? ` · you said: ${rating.verdict === "changed" ? "not true any more" : rating.verdict}` : "")));
+  if (!n && search?.why_none) box.append(el("p", "", search.why_none));
+  for (const m of [...memories ?? []].sort((a, b) => (a.place ?? 0) - (b.place ?? 0))) {
+    const p = el("p", "", (m.when ? new Date(m.when).toLocaleDateString() + "  " : "") + m.text.replace(/^(\[[^\]]*\] ?)+/, "") + (m.cut ? " …" : ""));
+    if (why(m)) p.append(el("small", "", why(m)));
+    if (m.id) p.append(act("Not in this chat", async () => { await put(`/chats/${chat}/uses/${m.id}`, null, "DELETE"); return "Not used here any more"; }));
+    box.append(p);
+  }
+  if (message) box.append(act("Good answer", async () => { await put(`/chats/messages/${message}/rating`, { verdict: "good" }); return "Marked as good"; }),
+    act("Not right", async () => { const note = prompt("What is true instead? You can leave this empty."); if (note === null) return; await put(`/chats/messages/${message}/rating`, { verdict: "wrong", note }); return "Marked as not right"; }),
+    act("Look further", async () => { if (!stop) send("/deeper"); }));
 }
 async function list() {
   const rows = await get("/chats?search=" + encodeURIComponent($("find").value));
@@ -51,7 +64,7 @@ async function list() {
 }
 async function open(id) {
   chat = id; talk.replaceChildren();
-  if (id) for (const m of (await get("/chats/" + id)).messages) { say("me", m.user); show(say("ice", ""), m.assistant); used(m.memories); }
+  if (id) for (const m of (await get("/chats/" + id)).messages) { say("me", m.user); show(say("ice", ""), m.assistant); used(m.memories, m.id, null, m.rating); }
   else say("note", "Ask anything. ICE remembers what you tell it, in every chat.");
   down(); list(); $("text").focus();
 }
@@ -59,7 +72,7 @@ async function send(text) {
   chat ??= crypto.randomUUID?.() ?? "chat-" + Date.now() + Math.random();
   talk.querySelector(".note")?.remove();
   say("me", text); const answer = say("ice", "…"); down();
-  let words = "", memories = [], event = "", rest = "";
+  let words = "", got = {}, event = "", rest = "";
   stop = new AbortController(); $("go").textContent = "Stop";
   try {
     const r = await fetch("/v1/chat/completions", { method: "POST", signal: stop.signal, headers: { "Content-Type": "application/json", "X-ICE-Conversation-ID": chat, "X-ICE-Events": "1" }, body: JSON.stringify({ model: "ice-proxy", stream: true, messages: [{ role: "user", content: text }] }) });
@@ -72,12 +85,13 @@ async function send(text) {
         if (!line) { event = ""; continue; }
         if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
         const data = JSON.parse(line.slice(6));
-        if (event === "memories") { memories = data.memories; chat = data.conversation_id; }
+        if (event === "memories") { got = data; chat = data.conversation_id; }
+        else if (event === "looking_again") answer.textContent = "Not in what I remembered at first. Looking again for " + data.for.join(", ") + " …";
         else if (event === "degraded" && !words) answer.textContent = "ICE got no answer from the model (" + data.reason + ").";
         else if (!event) { words += data.choices?.[0]?.delta?.content ?? ""; if (words) show(answer, words); down(); }
       }
     }
-    used(memories);
+    if (got.message_id) used(got.memories, got.message_id, got.search);
   } catch (e) { answer.textContent = e.name === "AbortError" ? words + "\n(stopped)" : "Something went wrong: " + e.message; }
   finally { stop = null; $("go").textContent = "Send"; down(); setTimeout(list, 800); }
 }

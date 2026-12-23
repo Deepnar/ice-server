@@ -337,6 +337,11 @@ def exchange_key(correlation_id: str, user_message: str) -> str:
     return hashlib.sha256(f"{correlation_id}:{user_message}".encode("utf-8")).hexdigest()
 
 
+def exchange_id(key: str) -> uuid.UUID:
+    """The id an exchange will have, known before it is kept: an app gets it with the answer, to rate it or bookmark it."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"ice-exchange:{key}")
+
+
 async def store_exchange(correlation_id: str, user_message: str, full_assistant_text: str, conversation_id: uuid.UUID, topic_tags: list,
                          intent_tags: list, context_reliance: str, model_used: str = "", is_private: bool = False,
                          memories: Optional[list] = None) -> Optional[str]:
@@ -384,6 +389,7 @@ async def store_exchange(correlation_id: str, user_message: str, full_assistant_
             embedding=embedding_list,
             decay_score=1.0,
             idempotency_key=idempotency_key,
+            id=exchange_id(idempotency_key),
         )
         write_db.add(turn)
         write_db.commit()
@@ -749,6 +755,8 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
 
     answers_where = other.where if other else await asyncio.to_thread(where_it_runs, model_name, generation_base_url)
 
+    this = {"conversation_id": str(conversation_id), "message_id": str(exchange_id(exchange_key(correlation_id, user_message)))}
+
     def look_wider(words: list) -> tuple:
         with SessionLocal() as session:            # the request's own session may be closed while an answer streams
             slots = session.query(MemorySlot).filter_by(is_active=True).all()
@@ -805,7 +813,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         })
 
         # SSE: the memories themselves, as the prompt holds them
-        yield sse_event("memories", {"conversation_id": str(conversation_id), "memories": memories, "search": search})
+        yield sse_event("memories", {**this, "memories": memories, "search": search})
 
         # SSE: generating
         yield sse_event("generating", {"model": model_to_use, "where": answers_where, "server": other.server if other else None})
@@ -834,7 +842,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
                     wider, found, about = await asyncio.to_thread(look_wider, wish)
                     log.info("looked_again", searches=len(wish), found=about["found"], given=about["given"])
                     memories[:] = found            # what is kept beside the answer
-                    yield sse_event("memories", {"conversation_id": str(conversation_id), "memories": found, "search": {**about, "again_for": wish}})
+                    yield sse_event("memories", {**this, "memories": found, "search": {**about, "again_for": wish}})
                     to_send = look_again.with_note(wider, look_again.looked(wish))
                     async for chunk in answering():
                         yield chunk
