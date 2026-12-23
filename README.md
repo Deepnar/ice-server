@@ -66,7 +66,8 @@ curl -fsSL https://raw.githubusercontent.com/Deepnar/ice-server/main/install.sh 
 ```
 
 The first start downloads about 6 GB of ICE's own small models. Then open <http://localhost:8000> and say something. Under each answer you can see
-which memories it used.
+which memories it used and why, say that it was right or wrong, or have ICE look further. When you write "no, that changed in May", ICE understands it and
+stops using what is not true any more; you can undo that.
 
 | Command | |
 |---|---|
@@ -82,9 +83,12 @@ ICE answers only to this computer. There is no sign-in yet, so do not open its p
 
 | Address | |
 |---|---|
-| `POST /v1/chat/completions` | OpenAI's format, streamed or whole. Name the chat with the header `X-ICE-Conversation-ID`; without it ICE recognises the chat by its messages. With `X-ICE-Events: 1` the stream also says what ICE recalled |
+| `POST /v1/chat/completions` | OpenAI's format, streamed or whole. Name the chat with the header `X-ICE-Conversation-ID`; without it ICE recognises the chat by its messages. With `X-ICE-Events: 1` the stream also says what ICE recalled, which search found each piece, how well it fits, where it was said, and why nothing was used when nothing was |
 | `GET /v1/models` | `ice-proxy` lets ICE choose; any other name is that model |
 | `GET /chats`, `GET /chats/{id}` | the chats, a search, and one chat's messages with the memories each answer used |
+| `PUT /chats/messages/{id}/rating` | `good`, `wrong`, `changed` (not true any more) or `none`, with a `note` saying what is true. `DELETE /chats/{id}/uses/{memory}` keeps one memory out of one chat, `PUT` lets it back |
+| `GET /chats/said-not-true` | what ICE stopped using because of something the person wrote; `POST /user-control/review-queue/{id}/undo` takes it back |
+| `deeper` in a chat request or in `/memory/recall` | look wider at once: `true`, or up to three searches of your own. ICE's own answers do it by themselves when the memory is missing (event `looking_again`); a person can type `/deeper` |
 | `GET /chats/{id}/memory`, `PUT …` | what this chat may remember. `uses`: `everything`, `project` (its project's chats), `chosen` (chats you pick), `this_chat`, `private` (nothing goes in, nothing is learned). Also only some subjects, what to leave out, and whether other chats may use this one |
 | `GET /commands`, `POST /commands` | the commands a person can type (`/remember`, `/tasks`, `/uses` ...), for your app's `/` menu, and running one. A reply may hold a question (`ask`): show it as buttons, and send `/yes` or `/no` |
 | `/providers` | models from other servers: an online service with your own key, or LM Studio, llama.cpp, vLLM or another Ollama at home |
