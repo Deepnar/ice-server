@@ -356,7 +356,7 @@ The episodic_memory table is the system's primary store of conversational turns.
 | **id** | UUID PK | uuid.uuid4 |
 | **conversation_id** | UUID FK → conversations.id |  |
 | **cluster_id** | UUID FK → context_clusters.id (nullable) | legacy single-cluster pointer; the M2M link table is authoritative |
-| **parent_message_id** | UUID self-FK | Dormant branching seam: chat/import ingestion never sets it and retrieval never traverses it; state-copy portability can round-trip externally populated links. Provider conversation imports flatten branches; NULL on current working-store turns. Cold storage does not carry it. |
+| **parent_message_id** | UUID self-FK | Not used. Versions of a chat are conversations (§11.7), not links between messages; the column stays because an export may carry it |
 | **batch_id** | UUID | groups a user turn + assistant reply; the join key used by Codex/Procedural workers |
 | **session_id** | UUID (nullable, indexed) | C6: one *sitting* — resolved at write time (src/memory/session.py): the previous turn's session is reused while the gap ≤ settings.session_gap_minutes (default 30), else a new one is minted (logged as `session_started`, the C7 trigger seam). NULL on pre-migration rows |
 | **is_private** | Boolean default false (indexed) | G16: incognito flag for none-scoped conversations — see §6.10 |
@@ -1635,6 +1635,7 @@ api/main.py constructs FastAPI(title="ICE Proxy", description="Infinite Context 
 | **POST** | /user-control/review-queue/\{item_id\}/refuse | say no to a waiting change (400 when it is not waiting) |
 | **POST** | /memory/recall | the memory for one message, for an app whose own agent answers. `chat_turn(only_memory=True)`: the same steps as a chat message up to the prompt, so both recall alike; returned without ICE's instructions, the chat's last messages and the question (`prompt_assembler.memory_text`). `memory_tokens` lowers the budget when ICE does not know the answering model |
 | **POST** | /memory/keep | store an exchange another agent answered, once per the app's own `id`, through the same `store_exchange` as chat; incognito chats stay private |
+| **POST** | /chats/\{id\}/branch | another version of a chat, or a chat of its own that begins with it (§11.7) |
 | **POST** | /chats/\{id\}/stop | end the answer being written (`src/api/stopping.py`); `stopped` is false when there is none |
 | **GET/POST/PUT/DELETE** | /providers, /providers/\{name\}, …/refresh, /providers/suggestions | models on other servers (§9.0); `suggestions` lists known services and what answers on this computer |
 | **GET/PUT** | /settings, /settings/\{name\} | the settings an app may change (`src/services/app_settings.py`): a fixed list, each read live, kept in `store_meta` under `app_settings`, loaded by `create_core()`, winning over `.env`; value null puts it back |
@@ -1817,6 +1818,31 @@ Two members deserve detail:
 *Measured (2026-12-24, gemma4:e4b, RTX 5090 laptop):* a slanted, noisy page of 646 words: 99.5% right in pieces, 82% in one look (323 words); tesseract 94.9 to 95.7%. A page takes about 18 s, a photo under 1 s for its words, a screenshot with five panels 16 to 44 s. Speech: 176 s in 4.7 s, 299 of 308 words, names often misspelled. **That was a computer's voice**; of a person only seven clips of two words were tried (all right), so longer real speech is not measured. *Not done:* HEIC, pictures inside Word files, slides and PDFs that also have text, pictures in imported chats.
 
 **Validation:** `tests/smoke/test_media.py` 20/20, `tests/smoke/test_pictures_in_chat.py` 8/8, `tests/smoke/test_providers.py` 16/16 (a server that refuses pictures).
+
+### **11.7 Versions of a chat, and a chat begun from another (B6, F13, 2026-12-24)**
+
+**What it is.** A message that is edited, or answered again, starts another *version*: a conversation of its own (`conversations.branch_of`, `branch_until`) that begins with what was said before that message and belongs to the same chat (`version_of`, the first version). Nothing is copied and nothing is thrown away. *New chat from here* is the same without `version_of`: from there on it is a chat like any other. `src/memory/branches.py` holds the rules; `services/chats.py::branch` makes one.
+
+**What each remembers.** A version's *line* is what was said in it, and in the ones it begins with up to where it left them. Everything that means "this chat" reads the line (`said_in`): the last messages, bookmarks, the classifier's context, the length of the chat, earlier pictures, the last sitting. What was said in another version is not used, in no form:
+
+- its exchanges, warm or cold: `exclude_message_ids` in the scope, applied by every leg (`_exclusion_filters`); a habit seen only there is left out as for an excluded chat;
+- a fact that came only from there (a fact is visible when one of its sources is);
+- that a fact was *replaced* there, or called untrue there: `still_true_facts` in the scope, so "the roof is steel" stays current in the version where only the other one said cedar. If something said here replaced the replacement, that one decides.
+
+**What other chats see.** One version of every chat: the one last written in. Going back to an older version and writing there makes that one count. A version picked by hand (`look_in`, or chosen for the chat) is the one that counts. All of this is worked out when a question comes (`unheard`); nothing in the store is marked, so there is nothing to undo or to get out of step. A store without versions pays one query (0.1 ms); one of 950 exchanges with 21 versions and 466 exchanges left out, 12 ms.
+
+**One chat for the person.** Name, what the chat may remember, its project, documents and "not here" hold in all versions; the list shows the chat once; deleting it deletes all of them. A chat begun from it keeps its own part and loses that beginning, and the preview of the deletion says how many there are.
+
+**How an app gets there.**
+- It says so: `instead_of` (the message's id) in the chat request. The id of the new version is in the answer's header.
+- It sends the whole chat every time and says nothing (`client_chat.resolve`): `chat_keys` holds for every message the questions before it (`after`) and the exchange it became. Another message after the same questions, when the earlier one was answered, is a version; when it was not answered it is the same message sent again. Two versions with the same questions are told apart by the answer the app sends back. A chat with a new name of its own that begins like a known one, to the letter, is a copy the app made, and begins with it.
+- Its own agent answers: `POST /chats/{id}/branch`, then `/memory/recall` and `/memory/keep` with that id. That is what T3 Code's fork and Pi's `/tree` and `/fork` need; both keep the messages, neither has a memory to keep apart.
+
+**Not done.** An edited *first* message is seen only when the app says so: without earlier questions it looks like any new message. The other branches inside a chat imported from ChatGPT or Claude are still skipped (counted, not read). Decisions and tasks noted in a coding project belong to the project, not to a version. Whole-batch summaries (off by default) stay with the conversation they were made in.
+
+**Validation (2026-12-24):** `tests/smoke/test_branches.py` 22/22; tried live with Qwen3.6-35B (an edited message, asked about in both versions and in a new chat) and in the browser.
+
+**Found on the way:** a private chat never read its own last messages (`_recent_turn_rows` left out every private exchange), so a follow-up question there had no context. It reads them now; an open chat begun from a private one still does not.
 
 ## **12. Coding ICE (E-coding core, 2026-07-18)**
 
