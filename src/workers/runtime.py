@@ -329,6 +329,12 @@ class MaintenanceRuntime:
         just-deleted conversation."""
         return self._generation_inflight > 0
 
+    @property
+    def others_wait(self) -> bool:
+        """For a long job on the graphics card, between two parts: is another one waiting for its turn?"""
+        with self._lock:
+            return sum(self._jobs[key.split("|", 1)[0]].lane == "gpu" for key in self._running_keys) > 1
+
     def _idle_seconds(self, now: Optional[datetime] = None) -> float:
         now = now or datetime.now(timezone.utc)
         anchor = self._last_activity or self._started_at or now

@@ -12,23 +12,30 @@ end state is one installer and a system binary would fight it:
     xlsx  openpyxl       csv   pandas           html  beautifulsoup4
     text  read directly (.txt .md .rst .org + source files)
 
-Deliberately unsupported, with an error naming what IS supported: legacy .doc,
-.rtf, .odt, .epub, images. Obscure relative to the work.
+    picture, sound, video, and the pages of a PDF that are only a picture:
+    a model on this computer puts them into words (src/ingestion/media.py)
 
-Scanned PDFs are DETECTED AND REFUSED rather than ingested as an empty
-document — a document that silently contains nothing is worse than one that
-failed, because nothing downstream can tell the difference. OCR is deferred to
-Track F as a pluggable extraction engine (see `extract.py`).
+Deliberately unsupported, with an error naming what IS supported: legacy .doc,
+.rtf, .odt, .epub. Obscure relative to the work.
+
+Reading by a model takes seconds to minutes, so it is done by the background
+job and never while a file is being sent: without a `Reading` a parser only
+counts what waits for one (`DocumentParse.waiting`).
 """
 
 import csv as csv_module
 import io
+import math
 import os
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Optional
 
-from src.api.config import settings
 import structlog
+
+from src.api.config import settings
+from src.ingestion import media
+from src.services.errors import ValidationError
 
 logger = structlog.get_logger("ice.ingestion.documents.parsers")
 
@@ -51,9 +58,25 @@ class DocumentParse:
     file_type: str
     title: str
     page_count: Optional[int] = None
+    waiting: int = 0            # pieces only a model can read, not read yet
+    seconds: int = 0            # about how long that takes
 
 
-class UnsupportedDocument(ValueError):
+class Reading:
+    """The pieces of a file a model has read. *keep* is called after each, so that a restart goes on after the last one; *before* waits for the person."""
+
+    def __init__(self, have: Optional[dict] = None, keep=lambda have: None, before=lambda: None):
+        self.have, self._keep, self._before = dict(have or {}), keep, before
+
+    def piece(self, name: str, work) -> str:
+        if name not in self.have:
+            self._before()
+            self.have[name] = work()
+            self._keep(self.have)
+        return self.have[name]
+
+
+class UnsupportedDocument(ValidationError, ValueError):
     """The file type is not supported, or the file carries no extractable text."""
 
 
@@ -67,12 +90,12 @@ TEXT_EXTENSIONS = {
 }
 REFUSED_EXTENSIONS = {
     ".doc": "legacy Word (.doc)", ".rtf": "RTF", ".odt": "OpenDocument",
-    ".epub": "EPUB", ".png": "images", ".jpg": "images", ".jpeg": "images",
-    ".gif": "images", ".webp": "images", ".tiff": "images", ".bmp": "images",
+    ".epub": "EPUB", ".heic": "HEIC (a phone can send it as JPEG)", ".svg": "SVG",
 }
+BY_MODEL = {"picture": media.PICTURES, "sound": media.SOUNDS, "video": media.VIDEOS}
 
-SUPPORTED_SUMMARY = ("pdf, docx, pptx, xlsx, csv/tsv, html, and any plain-text "
-                     "or source file (.txt .md .rst + code)")
+SUPPORTED_SUMMARY = ("pdf (scanned ones too), docx, pptx, xlsx, csv/tsv, html, pictures, sound, "
+                     "video, and any plain-text or source file (.txt .md .rst + code)")
 
 
 def detect_file_type(path: str) -> str:
@@ -96,6 +119,9 @@ def detect_file_type(path: str) -> str:
         return "csv"
     if ext in (".html", ".htm"):
         return "html"
+    for family, endings in BY_MODEL.items():
+        if ext in endings:
+            return family
     if ext in TEXT_EXTENSIONS:
         return ext.lstrip(".") or "txt"
     raise UnsupportedDocument(
@@ -117,7 +143,25 @@ def parse_text(path: str, file_type: str) -> DocumentParse:
                          title=os.path.basename(path))
 
 
-def parse_pdf(path: str) -> DocumentParse:
+def _pages_without_words(path: str, pages: list) -> list:
+    """Of these pages, the ones that hold a picture: a scan. The others are simply empty."""
+    import pypdfium2 as pdfium
+    from pypdfium2.raw import FPDF_PAGEOBJ_IMAGE
+
+    with pdfium.PdfDocument(path) as pdf:
+        return [n for n in pages if any(True for _ in pdf[n].get_objects(filter=[FPDF_PAGEOBJ_IMAGE], max_depth=4))]
+
+
+def _read_page(path: str, number: int) -> str:
+    import pypdfium2 as pdfium
+
+    with pdfium.PdfDocument(path) as pdf:
+        page = pdf[number]
+        picture = page.render(scale=min(200 / 72, 2600 / max(page.get_size()))).to_pil().convert("RGB")
+    return media.words_on(picture) or media.describe(picture)
+
+
+def parse_pdf(path: str, reading: Optional[Reading] = None) -> DocumentParse:
     from pypdf import PdfReader
     from pypdf.errors import PdfReadError
 
@@ -135,27 +179,62 @@ def parse_pdf(path: str) -> DocumentParse:
         except (NotImplementedError, PdfReadError) as exc:
             raise UnsupportedDocument(f"PDF is encrypted and cannot be read: {exc}")
 
-    blocks, total_chars = [], 0
+    blocks, bare = [], []
     for i, page in enumerate(reader.pages):
         try:
             text = page.extract_text() or ""
         except Exception as exc:            # one bad page must not kill the file
             logger.warning("pdf_page_extract_failed", page=i + 1, error=str(exc))
             text = ""
-        total_chars += len(text.strip())
+        if len(text.split()) < 10:          # a scan often still has a page number or a stamp as text
+            bare.append(i)
         if text.strip():
             blocks.append(Block(text=text, meta={"page": i + 1}))
 
     n_pages = len(reader.pages)
-    if total_chars == 0:
-        # D9: refuse, loudly and specifically. This is the scanned-PDF case and
-        # the user needs to know WHY nothing happened.
-        raise UnsupportedDocument(
-            f"no extractable text ({n_pages} pages, 0 characters) — this looks "
-            "like a scan. OCR is not enabled; see the Track F extraction-engine "
-            "item (Tika/Docling)")
-    return DocumentParse(blocks=blocks, file_type="pdf",
-                         title=os.path.basename(path), page_count=n_pages)
+    scanned = _pages_without_words(path, bare) if bare else []
+    if not blocks and not scanned:
+        raise UnsupportedDocument(f"there is nothing to read in it ({n_pages} empty pages)")
+    if reading is not None:
+        read = [Block(text=text, meta={"page": n + 1}) for n in scanned if (text := reading.piece(f"page {n + 1}", lambda n=n: _read_page(path, n))).strip()]
+        blocks = sorted([b for b in blocks if b.meta["page"] - 1 not in {r.meta["page"] - 1 for r in read}] + read, key=lambda b: b.meta["page"])
+    waiting = len(scanned) if reading is None else 0
+    return DocumentParse(blocks=blocks, file_type="pdf", title=os.path.basename(path), page_count=n_pages, waiting=waiting, seconds=waiting * 10)
+
+
+def parse_picture(path: str, reading: Optional[Reading] = None) -> DocumentParse:
+    title = os.path.basename(path)
+    try:
+        picture = media.open_picture(path)
+    except media.CannotRead as exc:
+        raise UnsupportedDocument(str(exc)) from exc
+    if reading is None:
+        return DocumentParse(blocks=[], file_type="picture", title=title, waiting=1, seconds=10)
+    return DocumentParse(blocks=[Block(text=reading.piece("picture", lambda: media.describe(picture)))], file_type="picture", title=title)
+
+
+def _watch(path: str, start: int, video: bool) -> str:
+    """Some minutes of a recording: what is said and, in a video, what is seen, in the order it happens."""
+    lines = [(s["start"], s["text"]) for s in media.spoken(path, start)]
+    if video:
+        lines += [(at, "Seen: " + media.describe(still).replace("\n", " ")) for at, still in media.stills(path, start)]
+    return "\n".join(f"[{media.clock(at)}] {text}" for at, text in sorted(lines, key=lambda line: line[0]))
+
+
+def parse_recording(path: str, reading: Optional[Reading] = None, video: bool = False) -> DocumentParse:
+    title, family, part = os.path.basename(path), "video" if video else "sound", media.SPOKEN_PART
+    try:
+        seconds = media.length(path)
+    except media.CannotRead as exc:
+        raise UnsupportedDocument(str(exc)) from exc
+    parts = range(0, max(1, math.ceil(seconds)), part)
+    if reading is None:
+        return DocumentParse(blocks=[], file_type=family, title=title, waiting=len(parts), seconds=round(seconds * (0.4 if video else 0.04)) + 5)
+    blocks = [Block(text=text, meta={"time": f"{media.clock(at)} to {media.clock(min(seconds, at + part))}"})
+              for at in parts if (text := reading.piece(f"from {at}", lambda at=at: _watch(path, at, video))).strip()]
+    if not blocks:
+        raise UnsupportedDocument("nothing is said in it" + (" and nothing can be seen" if video else ""))
+    return DocumentParse(blocks=blocks, file_type=family, title=title)
 
 
 def parse_docx(path: str) -> DocumentParse:
@@ -346,15 +425,18 @@ def parse_xlsx(path: str) -> DocumentParse:
                          title=os.path.basename(path), page_count=len(sheets))
 
 
+_READ_BY_MODEL = {"pdf": parse_pdf, "picture": parse_picture, "sound": parse_recording, "video": partial(parse_recording, video=True)}
 _PARSERS = {
-    "pdf": parse_pdf, "docx": parse_docx, "pptx": parse_pptx,
+    "docx": parse_docx, "pptx": parse_pptx,
     "html": parse_html, "csv": parse_csv, "xlsx": parse_xlsx,
 }
 
 
-def parse_file(path: str, file_type: Optional[str] = None) -> DocumentParse:
-    """Dispatch to the family parser. `file_type` overrides the extension."""
+def parse_file(path: str, file_type: Optional[str] = None, reading: Optional[Reading] = None) -> DocumentParse:
+    """Dispatch to the family parser. `file_type` overrides the extension. Without *reading*, what only a model can read is counted and left."""
     file_type = file_type or detect_file_type(path)
+    if file_type in _READ_BY_MODEL:
+        return _READ_BY_MODEL[file_type](path, reading)
     parser = _PARSERS.get(file_type)
     if parser is not None:
         return parser(path)
@@ -375,6 +457,8 @@ def block_label(meta: dict) -> str:
         return ""
     if "page" in meta:
         return f"p.{meta['page']}"
+    if "time" in meta:
+        return meta["time"]
     if "slide" in meta:
         return f"slide {meta['slide']}"
     if "heading" in meta:

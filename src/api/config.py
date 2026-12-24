@@ -14,6 +14,13 @@ class Settings(BaseSettings):
     # The names ICE answers to. A web page on another site can point its own name at this computer and read a server that
     # answers to any name; one that is opened to other machines on purpose adds its name here (comma-separated, * = any).
     upload_max_mb: int = 500        # the largest file an app may send
+    # Pictures, sound and video. Something is read once, into text, by a model on this computer; the picture itself goes to the answering model when that one can see.
+    reading_model: str = ""         # reads pictures, scanned pages and sound; empty = the background model, or the answering one when only that one can
+    picture_side: int = Field(default=2000, ge=512, le=4096)         # longest side in pixels at which a picture is kept and shown to a model
+    pictures_per_message: int = Field(default=10, ge=1, le=100)
+    pictures_from_before: int = Field(default=2, ge=0, le=10)        # earlier pictures shown again: the last of this chat, and those of the memories used
+    chat_file_max_mb: int = Field(default=25, ge=1, le=500)          # one file inside a message; a larger one is sent as a document
+    video_still_seconds: float = Field(default=10.0, ge=1.0)         # stills of a video are at least this far apart
     allowed_hosts: str = "localhost,127.0.0.1,[::1],host.docker.internal,testserver"
     classifier_threshold: float = 0.3
     confidence_fallback_threshold: float = 0.5            # as evaluated in the paper (0.75 was the code's own default, never run there)
@@ -25,7 +32,7 @@ class Settings(BaseSettings):
     # its own honest name and is the rollback artifact.
     classifier_model_path: str = "models/classifier/ice_classifier_v4_schema2.pt"
     label_schema_path: str = "data/labeled/label_schema.json"
-    default_fallback_model: str = "qwen2.5:7b"
+    default_fallback_model: str = "gemma4:e4b"      # answers when nobody named a model (the installer asks for one): always there, sees and hears
     # G28: source-backed rescue of a negative retrieval decision (the current-source
     # skip of a positive was removed after Z2 F1). Rescue needs both switches.
     # The model's enum is never substituted for a calibrated classifier prior.
@@ -237,11 +244,8 @@ class Settings(BaseSettings):
     # (a "sitting") — the boundary clustering/C7 maintenance key off.
     session_gap_minutes: int = 30
 
-    # ── C12 D10: document text extraction. "builtin" = the pure-python parser
-    # set (embedded text only; scanned PDFs are refused, never silently
-    # ingested empty). "tika"/"docling" are reserved for the Track F OCR item —
-    # they run as their own containers, exactly as Open WebUI does it, so
-    # adding OCR never puts a system binary in setup.sh.
+    # What takes the text out of a document. "builtin": ICE's own parsers, with the reading model for scans, pictures and recordings.
+    # "tika"/"docling" are names kept for engines in containers of their own; not built.
     document_extraction_engine: str = "builtin"
 
     context_input_fraction: float = 0.75

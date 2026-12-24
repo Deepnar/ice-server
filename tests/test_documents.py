@@ -426,8 +426,8 @@ try:
           again.get("enabled_here") is True)
     documents_svc.set_document_enabled(db, str(doc.id), str(conv_b.id), False)
 
-    # ══ Check 12: a PDF with no text layer is refused ════════════════════
-    print("── check 12: scanned PDF refused, not silently empty ──")
+    # ══ Check 12: a PDF with nothing on it is refused (a scan is read: tests/smoke/test_media.py) ══
+    print("── check 12: an empty PDF refused, not silently empty ──")
     blank_pdf = os.path.join(tmpdir, "scan.pdf")
     try:
         from pypdf import PdfWriter
@@ -440,10 +440,9 @@ try:
             parsers.parse_file(blank_pdf)
         except parsers.UnsupportedDocument as exc:
             refused_msg = str(exc)
-        check("no-text PDF raises, naming the scan and OCR",
-              "no extractable text" in refused_msg and "OCR" in refused_msg)
+        check("an empty PDF raises, saying there is nothing in it", "nothing to read" in refused_msg)
     except Exception as exc:
-        check(f"no-text PDF refused (skipped: {exc})", False)
+        check(f"an empty PDF refused (skipped: {exc})", False)
 
     # ══ Check 13: a CSV is DESCRIBED, not dumped ═════════════════════════
     print("── check 13: tabular ingestion describes the table ──")

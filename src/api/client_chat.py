@@ -17,9 +17,9 @@ from typing import Optional
 
 import structlog
 
-from src.api.config import settings
 from src.memory.models import ChatKey, Conversation, EpisodicMemory
 from src.memory.source import source_units
+from src.services import attachments
 from src.services.chat_memory import new_chat_scope
 
 logger = structlog.get_logger("ice.api.client_chat")
@@ -35,25 +35,28 @@ class ChatRequest:
     before: list                                 # their earlier messages in this chat, oldest first
     last_answer: str                             # the answer they are replying to
     messages: list                               # the request's own messages, contents as text
+    content: object = None                       # that message as it came, with its files
 
 
 def text_of(content) -> str:
-    """A message's words: a plain string, or the text parts of a list (pictures are left out)."""
+    """A message's words: a plain string, or the text parts of a list. One that is only files is called by their names."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
+        words = "\n".join(p["text"] for p in content if isinstance(p, dict) and isinstance(p.get("text"), str))
+        return words if words.strip() else "".join(f"[{name}]" for name in attachments.names(content))
     return ""
 
 
 def read(messages) -> ChatRequest:
-    plain = [dict(role=m.get("role"), content=text_of(m.get("content"))) for m in messages or [] if isinstance(m, dict)]
+    messages = [m for m in messages or [] if isinstance(m, dict)]
+    plain = [dict(role=m.get("role"), content=text_of(m.get("content"))) for m in messages]
     asked = [i for i, m in enumerate(plain) if m["role"] == "user" and m["content"]]
     if not asked:
         return ChatRequest("", [], "", plain)
     last = asked[-1]
     answer = next((m["content"] for m in reversed(plain[:last]) if m["role"] == "assistant"), "")
-    return ChatRequest(plain[last]["content"], [plain[i]["content"] for i in asked[:-1]], answer, plain)
+    return ChatRequest(plain[last]["content"], [plain[i]["content"] for i in asked[:-1]], answer, plain, messages[last].get("content"))
 
 
 def _squeeze(text: str) -> str:

@@ -5,6 +5,9 @@ import re
 from dataclasses import dataclass
 
 
+SEEN_AFTER = "\n\n"
+
+
 @dataclass(frozen=True)
 class SourceUnit:
     role: str
@@ -17,12 +20,19 @@ def digest(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def chat_provenance(user: str, assistant: str) -> dict:
-    raw = f"User: {user}\n\nAssistant: {assistant}"
+def exchange_text(user: str, assistant: str, seen: str = "") -> str:
+    """One exchange as it is kept. *seen*: what the files sent with it show or say, in a model's words."""
+    return f"User: {user}{SEEN_AFTER + seen if seen else ''}\n\nAssistant: {assistant}"
+
+
+def chat_provenance(user: str, assistant: str, seen: str = "") -> dict:
+    raw = exchange_text(user, assistant, seen)
     start = len("User: ")
-    assistant_start = start + len(user) + len("\n\nAssistant: ")
+    seen_start = start + len(user) + len(SEEN_AFTER)
+    assistant_start = len(raw) - len(assistant)
     return {"raw_sha256": digest(raw), "segments": [
         {"role": "user", "start": start, "end": start + len(user)},
+        *([{"role": "document", "start": seen_start, "end": seen_start + len(seen)}] if seen else []),
         {"role": "assistant", "start": assistant_start, "end": len(raw)},
     ]}
 

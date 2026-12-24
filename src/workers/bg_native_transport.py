@@ -59,6 +59,17 @@ def estimate_input_tokens(messages) -> int:
     return count_messages(messages)
 
 
+def native_messages(messages) -> list:
+    """OpenAI's message form as Ollama's own: the words as one text, the pictures beside it."""
+    out = []
+    for m in messages:
+        if isinstance(m.get("content"), list):
+            text = "\n".join(p["text"] for p in m["content"] if p.get("type") == "text")
+            m = {**m, "content": text, "images": [p["image_url"]["url"].split(",", 1)[1] for p in m["content"] if p.get("type") == "image_url"]}
+        out.append(m)
+    return out
+
+
 def model_maximum(model):
     from src.model_registry.runtime_probe import observed_context_window
     return observed_context_window(model)["gguf_max"]
@@ -122,7 +133,8 @@ def chat_completion(**kwargs):
     max_tokens = int(kwargs.get("max_tokens") or 0)
     extra = dict(kwargs.get("extra_body") or {})
     estimated = estimate_input_tokens(messages)
-    required = math.ceil(estimated * settings.token_count_safety_margin) + max_tokens
+    pictures = sum(p.get("type") == "image_url" for m in messages if isinstance(m.get("content"), list) for p in m["content"])
+    required = math.ceil(estimated * settings.token_count_safety_margin) + max_tokens + 2600 * pictures
     maximum = model_maximum(model)
     if maximum and required > maximum:
         logger.warning("bg_input_over_model_window", model=model, required=required,
@@ -137,7 +149,7 @@ def chat_completion(**kwargs):
         options["temperature"] = kwargs["temperature"]
     if max_tokens:
         options["num_predict"] = max_tokens
-    body = {"model": model, "messages": messages, "stream": False,
+    body = {"model": model, "messages": native_messages(messages), "stream": False,
             "keep_alive": settings.bg_keep_alive, "options": options}
     effort = extra.pop("reasoning_effort", None)
     if effort is not None:

@@ -14,6 +14,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Text,
     event,
 )
@@ -516,6 +517,8 @@ class Document(Base):
     # with "source file is gone", because run_document_ingest re-parses from
     # source_path (found 2026-07-28; the suite only ever ran inline).
     source_text = Column(Text, nullable=True)
+    # A scan, a picture or a recording is read piece by piece by a model: {piece: its text}, kept as it goes, so a restart goes on where it was.
+    read_so_far = Column(JSONB, nullable=True)
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id"), nullable=True)
     # D4 latch: flips true the first time a SECOND distinct conversation enables
     # this document, and never flips back. The document's TEXT stays opt-in
@@ -694,6 +697,25 @@ class Feedback(Base):
     verdict = Column(Text, nullable=False)                                 # good | wrong | changed | not_here
     note = Column(Text, nullable=False, default="", server_default="")     # what is true instead, or why
     noticed_by_ice = Column(Boolean, nullable=False, default=False, server_default="false")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class Attachment(Base):
+    """A picture or a sound sent in a chat (src/services/attachments.py). Kept here and not in a folder: a backup, an export and a deletion then cannot
+    miss it. What it shows or says is also part of its exchange, as something no person said."""
+    __tablename__ = "attachments"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id = Column(UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    message_id = Column(UUID(as_uuid=True), nullable=False, index=True)    # the exchange; no foreign key: an archived one has moved
+    position = Column(Integer, nullable=False, default=0, server_default="0")
+    kind = Column(Text, nullable=False)                                    # picture | sound
+    name = Column(Text, nullable=False)
+    mime = Column(Text, nullable=False)
+    data = Column(LargeBinary, nullable=False)
+    width = Column(Integer, nullable=True)
+    height = Column(Integer, nullable=True)
+    says = Column(Text, nullable=True)                                     # what it shows or says, in words; NULL: not read yet
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

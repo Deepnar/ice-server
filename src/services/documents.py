@@ -30,9 +30,11 @@ from sqlalchemy.orm import Session
 
 from src.ingestion.documents import extract, ingest, parsers
 from src.ingestion.documents import kind as kind_mod
+from src.ingestion.media import CannotRead
 from src.memory.models import Conversation, Document, DocumentLink
 from src.services import uploads
 from src.services.errors import NotFoundError, ValidationError
+from src.workers.runtime import JobYielded, yield_if_user_active
 
 logger = structlog.get_logger("ice.services.documents")
 
@@ -56,6 +58,7 @@ def _doc_dict(db: Session, doc: Document,
         "byte_size": doc.byte_size,
         "n_sections": doc.n_sections,
         "page_count": doc.page_count,
+        "pieces_read": len(doc.read_so_far or {}),
         "project_id": str(doc.project_id) if doc.project_id else None,
         "knowledge_shared": doc.knowledge_shared,
         "shared_at": doc.shared_at.isoformat() if doc.shared_at else None,
@@ -134,7 +137,8 @@ def add_document(db: Session, *, conversation_id: Optional[str] = None,
 
     # The kind decides the destination, so it is settled before anything is
     # written. For a file this reads the extracted text, not the bytes.
-    if file_type in ("csv", "xlsx", "pptx", "docx"):
+    waits = extract.extract(path, file_type) if path and file_type in ("pdf", *parsers.BY_MODEL) else None      # what only a model can read is read by the job
+    if file_type in ("csv", "xlsx", "pptx", "docx", *parsers.BY_MODEL) or (waits and waits.waiting):
         # Structured formats are documents by construction — a spreadsheet is
         # not a chat log, and asking a model would only add a way to be wrong.
         resolved_kind = kind_mod.DOCUMENT
@@ -142,7 +146,7 @@ def add_document(db: Session, *, conversation_id: Optional[str] = None,
             raise ValidationError(
                 f"a .{file_type} file cannot be ingested as a transcript")
     else:
-        parse_for_kind = (extract.extract(path, file_type) if path
+        parse_for_kind = (waits or extract.extract(path, file_type) if path
                           else parsers.parse_blob(blob, filename, file_type))
         sample = "\n\n".join(b.text for b in parse_for_kind.blocks)[:20_000]
         resolved_kind = kind_mod.detect_blob_kind(
@@ -156,16 +160,18 @@ def add_document(db: Session, *, conversation_id: Optional[str] = None,
             path=path, dry_run=dry_run, runtime=runtime,
             classifier=classifier, embedder=embedder, llm=llm)
 
-    parse = (extract.extract(path, file_type) if path
+    parse = (waits or extract.extract(path, file_type) if path
              else parsers.parse_blob(blob, filename, file_type))
+    if parse.waiting and runtime is None and not dry_run:
+        parse = extract.extract(path, file_type, parsers.Reading())
     sections = ingest.build_sections(parse)
-    if not sections:
+    if not sections and not parse.waiting:
         raise ValidationError("nothing to ingest — the document has no text")
 
     if dry_run:
-        seconds = ingest.estimate_seconds(len(sections))
+        seconds = ingest.estimate_seconds(len(sections)) + parse.seconds
         return {"dry_run": True, "filename": filename, "file_type": file_type,
-                "kind": resolved_kind, "n_sections": len(sections),
+                "kind": resolved_kind, "n_sections": len(sections), "read_by_a_model": parse.waiting,
                 "page_count": parse.page_count,
                 "estimate_seconds": round(seconds),
                 "estimate_human": _human(seconds),
@@ -282,6 +288,9 @@ def _run_ingest(db, doc, parse, *, runtime, classifier, embedder, llm,
         report = ingest.ingest_document(
             db, doc, parse, runtime=runtime, classifier=classifier,
             embedder=embedder, llm=llm, deadline=deadline)
+    except JobYielded:                    # nothing failed: it goes on from here when the person is done
+        db.rollback()
+        raise
     except Exception as exc:
         db.rollback()
         doc = db.get(Document, doc.id)
@@ -335,7 +344,26 @@ def run_document_ingest(db: Session, document_id: str) -> None:
     if doc.status == "ready":
         return
     if doc.source_path and os.path.exists(doc.source_path):
-        parse = extract.extract(doc.source_path, doc.file_type)
+        def keep(have: dict) -> None:
+            doc.read_so_far, doc.updated_at = dict(have), datetime.now(timezone.utc)
+            db.commit()
+
+        before = len(doc.read_so_far or {})
+
+        def step_aside() -> None:
+            """Between two pieces: for the person, and for shorter work that waits. The runtime runs this again, and it goes on after the last piece."""
+            yield_if_user_active("reading a document")
+            runtime = _get_runtime()
+            if runtime is not None and runtime.others_wait and len(doc.read_so_far or {}) > before:
+                raise JobYielded("reading a document: other work waits")
+
+        try:
+            parse = extract.extract(doc.source_path, doc.file_type, parsers.Reading(doc.read_so_far, keep, step_aside))
+        except (parsers.UnsupportedDocument, CannotRead) as exc:      # trying again would not help; anything else is tried again and goes on after the last piece
+            doc.status, doc.error = "failed", str(exc)[:1000]
+            db.commit()
+            logger.error("document_not_readable", document=str(doc.id), reason=str(exc))
+            return
     elif doc.source_text:
         parse = parsers.parse_blob(doc.source_text, doc.filename, doc.file_type)
     else:
@@ -348,6 +376,12 @@ def run_document_ingest(db: Session, document_id: str) -> None:
     _run_ingest(db, doc, parse, runtime=_get_runtime(),
                 classifier=core.classifier if core is not None else None,
                 embedder=None, llm=None)
+
+
+def words_at_once(path: str) -> str:
+    """The words of a file that needs no model to be read; empty for a scan, a picture or a recording."""
+    parse = extract.extract(path, parsers.detect_file_type(path))
+    return "" if parse.waiting else "\n\n".join(filter(None, (f"[{label}]\n{b.text}" if (label := parsers.block_label(b.meta)) else b.text for b in parse.blocks)))
 
 
 def _get_runtime():

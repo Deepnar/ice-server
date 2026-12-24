@@ -119,8 +119,16 @@ def count_messages(messages) -> int:
     """
     total = 0
     for m in messages or []:
-        total += count(m.get("content") or "") + MESSAGE_OVERHEAD_TOKENS
+        content = m.get("content") or ""
+        if isinstance(content, list):              # with pictures: their words only, see picture_tokens
+            content = "\n".join(p.get("text") or "" for p in content)
+        total += count(content) + MESSAGE_OVERHEAD_TOKENS
     return total
+
+
+def picture_tokens(width: int, height: int) -> int:
+    """The most a picture takes in a model's window. Models differ: 2000 x 1367 is 2,129 in Qwen3.6 and 308 in Gemma 4 (2026-12-24)."""
+    return min(2600, width * height // 1024 + 16)
 
 
 def estimate(text: str, is_code: bool = False) -> int:
