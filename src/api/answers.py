@@ -7,6 +7,7 @@ import uuid
 from contextlib import aclosing
 
 from src.memory.models import Conversation, EpisodicMemory
+from src.services import attachments
 from src.retrieval.orchestrator import HybridRetrievalOrchestrator
 
 SHOWN = 600                                      # characters of each memory kept beside an answer
@@ -73,12 +74,13 @@ def used_memories(db, fragments, question: str = "") -> list:
 
     `found_by`: the searches that brought it: words, meaning, name (someone or something the question names), archive, habit, summary. `shared_words`: the
     question's words it holds. `place`: 1 for the piece that fits the question best. `fit`: the reranker's own estimate that it helps, 0 to 1; none when the
-    reranker did not read. `said_in`: where it was said, so an app can open it.
+    reranker did not read. `said_in`: where it was said, so an app can open it. `files`: pictures and sound sent there.
     """
     rows = {str(r) for f in fragments for r in (f.fact_source_row_ids or ((f.source_batch_id,) if f.source_type == "episodic" and f.source_batch_id else ()))}
     said = {str(i): dict(message=str(i), chat=str(c), title=title, when=at.isoformat() if at else None) for i, c, title, at in
             db.query(EpisodicMemory.id, EpisodicMemory.conversation_id, Conversation.title, EpisodicMemory.timestamp)
             .outerjoin(Conversation, Conversation.id == EpisodicMemory.conversation_id).filter(EpisodicMemory.id.in_(rows)).all()} if rows else {}
+    files = attachments.of(db, said) if said else {}
     place = {id(f): n for n, f in enumerate(sorted(fragments, key=lambda f: -f.score), 1)}
     asked, out = HybridRetrievalOrchestrator._extract_prompt_keywords(question or ""), []
     for f in fragments:
@@ -87,7 +89,8 @@ def used_memories(db, fragments, question: str = "") -> list:
         out.append(dict(id=(f.origin_fact_ids or (f.source_batch_id,))[0], kind=f.source_type, text=f.text[:SHOWN], cut=len(f.text) > SHOWN,
                         conversation_id=str(f.conversation_id) if f.conversation_id else None, when=source[0]["when"] if source else None,
                         found_by=list(dict.fromkeys(found)), shared_words=sorted(asked & HybridRetrievalOrchestrator._extract_prompt_keywords(f.text)),
-                        place=place[id(f)], fit=round(1 / (1 + math.exp(-f.fit)), 3) if f.fit is not None else None, said_in=source[:5]))
+                        place=place[id(f)], fit=round(1 / (1 + math.exp(-f.fit)), 3) if f.fit is not None else None, said_in=source[:5],
+                        files=[{k: a[k] for k in ("id", "kind", "name")} for s in source[:5] for a in files.get(s["message"], [])]))
     return out
 
 

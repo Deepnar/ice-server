@@ -1,14 +1,14 @@
 """/chats: the list of chats, their messages, names and search. What a chat may remember. Deleting is under /user-control."""
 from typing import Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from src.api import client_chat, stopping
 from src.api.db import get_db
 from src.api.routers.adapter import service_errors
-from src.services import chat_memory, chats, clusters, feedback
+from src.services import attachments, chat_memory, chats, clusters, feedback
 
 router = APIRouter(prefix="/chats", tags=["chats"])
 
@@ -42,6 +42,15 @@ def list_chats(limit: int = 50, offset: int = 0, search: str = "", db: Session =
 def subjects(search: str = "", chat_id: str = "", limit: int = 50, offset: int = 0, db: Session = Depends(get_db)):
     with service_errors():
         return clusters.list_subjects(db, search, chat_id, limit, offset)
+
+
+@router.get("/files/{file_id}")
+def sent_file(file_id: str, db: Session = Depends(get_db)):
+    """A picture or a sound sent in a chat."""
+    with service_errors():
+        file = attachments.one(db, file_id)
+    return Response(bytes(file.data), media_type=file.mime if file.mime.startswith(("image/", "audio/")) else "application/octet-stream",
+                    headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=86400"})
 
 
 class Rating(BaseModel):

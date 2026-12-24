@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from src.memory.models import Conversation, EpisodicMemory
 from src.memory.source import source_units
+from src.services import attachments
 from src.services.chat_memory import uses
 from src.services.errors import NotFoundError, ValidationError
 from src.services.feedback import ratings
@@ -47,10 +48,10 @@ def chat_messages(db: Session, chat_id: str, limit: int = 100, before: str = "")
         query = query.filter(EpisodicMemory.timestamp < mark)
     rows = query.order_by(EpisodicMemory.timestamp.desc()).limit(max(1, min(limit, 500))).all()
     said = lambda row, role: "\n".join(u.text for u in source_units(row) if u.role == role)
-    rated = ratings(db, [r.id for r in rows])
+    rated, files = ratings(db, [r.id for r in rows]), attachments.of(db, [r.id for r in rows])
     return dict(id=str(conv.id), title=conv.title, uses=uses(conv),
                 messages=[dict(id=str(r.id), at=r.timestamp.isoformat(), user=said(r, "user") or r.raw_text, assistant=said(r, "assistant"),
-                               bookmarked=bool(r.is_bookmarked), memories=r.memories_used or [], rating=rated.get(str(r.id))) for r in reversed(rows)])
+                               bookmarked=bool(r.is_bookmarked), memories=r.memories_used or [], files=files.get(str(r.id), []), rating=rated.get(str(r.id))) for r in reversed(rows)])
 
 
 def rename_chat(db: Session, chat_id: str, title: str) -> dict:

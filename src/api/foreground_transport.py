@@ -9,7 +9,7 @@ import httpx
 import structlog
 
 from src.api.config import settings
-from src.workers.bg_native_transport import fit_num_ctx
+from src.workers.bg_native_transport import fit_num_ctx, native_messages
 
 logger = structlog.get_logger("ice.api.foreground_transport")
 
@@ -64,6 +64,7 @@ def build_generation_request(model: str, messages: list, prompt_tokens: int,
     else:
         logger.warning("ollama_num_ctx_disabled", model=model,
                        reason="native request has no explicit context window")
+    body["messages"] = native_messages(messages)
     return GenerationRequest(f"{base}/api/chat", body, True, headers or {})
 
 

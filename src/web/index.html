@@ -19,14 +19,15 @@ nav button, nav input { width: 100%; margin-bottom: .5rem; text-align: left; }
 .me, .ice { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1rem; } .me { background: var(--mine); border-radius: .75rem; padding: .625rem .875rem; margin-left: 15%; }
 details { color: var(--soft); font-size: .875rem; margin: -.5rem 0 1.5rem; } details p { white-space: pre-wrap; overflow-wrap: anywhere; border-top: 1px solid var(--line); padding-top: .5rem; margin: .5rem 0; }
 small { display: block; } .act { font-size: .8125rem; padding: .125rem .5rem; margin: .25rem .375rem 0 0; }
-form { display: grid; grid-template-columns: 1fr auto; gap: .5rem; padding: .75rem max(1.25rem, calc(50% - 24rem)) 1rem; } textarea { resize: none; field-sizing: content; min-height: 2.75rem; max-height: 40dvh; }
+.files { display: flex; flex-wrap: wrap; gap: .5rem; } .files img { max-width: 14rem; max-height: 10rem; border-radius: .5rem; } #sending { grid-column: 1 / -1; } #sending:empty { display: none; }
+form { display: grid; grid-template-columns: auto 1fr auto; gap: .5rem; padding: .75rem max(1.25rem, calc(50% - 24rem)) 1rem; } textarea { resize: none; field-sizing: content; min-height: 2.75rem; max-height: 40dvh; }
 pre { white-space: pre-wrap; background: var(--side); border: 1px solid var(--line); border-radius: .5rem; padding: .625rem; margin: .25rem 0; } code, pre { font: .875em ui-monospace, monospace; }
 .note { color: var(--soft); } @media (max-width: 44rem) { body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } nav { max-height: 30dvh; border-right: 0; border-bottom: 1px solid var(--line); } main { min-height: 0; } }
 </style>
 </head>
 <body>
 <nav aria-label="Chats"><button id="new">New chat</button><input id="find" type="search" placeholder="Search chats" aria-label="Search chats"><div id="chats"></div></nav>
-<main><div id="talk" aria-live="polite"></div><form id="ask"><textarea id="text" rows="1" placeholder="Write to ICE" aria-label="Your message" autofocus></textarea><button id="go">Send</button></form></main>
+<main><div id="talk" aria-live="polite"></div><form id="ask"><div id="sending" class="files"></div><input id="pick" type="file" multiple hidden><button id="add" type="button" aria-label="Add pictures, sound or documents">+</button><textarea id="text" rows="1" placeholder="Write to ICE" aria-label="Your message" autofocus></textarea><button id="go">Send</button></form></main>
 <script type="module">
 const $ = id => document.getElementById(id), talk = $("talk");
 let chat = null, stop = null;
@@ -37,6 +38,19 @@ function show(box, text) {
   box.replaceChildren(...text.split(/(```[\s\S]*?(?:```|$))/).flatMap((part, i) => i % 2 ? [el("pre", "", part.replace(/^```.*\n?|```$/g, ""))]
     : part.replace(/^#{1,6} (.*)$/gm, "**$1**").replace(/^(\s*)[*-] +/gm, "$1• ").split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/).map((t, j) => j % 2 ? (t[0] === "`" ? el("code", "", t.slice(1, -1)) : el("b", "", t.slice(2, -2))) : new Text(t))));
 }
+let sending = [];
+// a file as it stands in a chat: a picture itself, anything else by its name
+const file = (name, picture, does) => { const e = picture ? el("img") : el(does ? "button" : "span", "act", name); if (picture) { e.src = picture; e.alt = name; } if (does) { e.type = "button"; e.title = "Take out " + name; e.onclick = does; } return e; };
+const withFiles = (box, files) => { if (files?.length) { const row = el("div", "files"); row.append(...files.map(f => file(f.name, f.kind === "picture" && (f.url ?? "/chats/files/" + f.id)))); box.append(row); } return box; };
+const waiting = () => $("sending").replaceChildren(...sending.map(f => file(f.name, f.kind === "picture" && f.url, () => { sending = sending.filter(g => g !== f); waiting(); })));
+async function add(files) {
+  for (const f of files) {
+    const url = await new Promise((done, bad) => { const r = new FileReader(); r.onload = () => done(r.result); r.onerror = bad; r.readAsDataURL(f); });
+    sending.push({ name: f.name, url, kind: f.type.startsWith("image/") ? "picture" : f.type.startsWith("audio/") ? "sound" : "document" });
+  }
+  waiting(); $("text").focus();
+}
+const asPart = ({ kind, name, url }) => kind === "picture" ? { type: "image_url", name, image_url: { url } } : kind === "sound" ? { type: "audio", name, mimeType: url.slice(5).split(";")[0], data: url.split(",")[1] } : { type: "file", file: { filename: name, file_data: url } };
 const down = () => talk.scrollTop = talk.scrollHeight;
 const get = async (path, options) => { const r = await fetch(path, options); if (!r.ok) throw new Error((await r.text()).slice(0, 300) || r.status); return r.json(); };
 
@@ -64,18 +78,18 @@ async function list() {
 }
 async function open(id) {
   chat = id; talk.replaceChildren();
-  if (id) for (const m of (await get("/chats/" + id)).messages) { say("me", m.user); show(say("ice", ""), m.assistant); used(m.memories, m.id, null, m.rating); }
+  if (id) for (const m of (await get("/chats/" + id)).messages) { withFiles(say("me", m.user), m.files); show(say("ice", ""), m.assistant); used(m.memories, m.id, null, m.rating); }
   else say("note", "Ask anything. ICE remembers what you tell it, in every chat.");
   down(); list(); $("text").focus();
 }
-async function send(text) {
+async function send(text, files = []) {
   chat ??= crypto.randomUUID?.() ?? "chat-" + Date.now() + Math.random();
   talk.querySelector(".note")?.remove();
-  say("me", text); const answer = say("ice", "…"); down();
+  withFiles(say("me", text), files); const answer = say("ice", "…"); down();
   let words = "", got = {}, event = "", rest = "";
   stop = new AbortController(); $("go").textContent = "Stop";
   try {
-    const r = await fetch("/v1/chat/completions", { method: "POST", signal: stop.signal, headers: { "Content-Type": "application/json", "X-ICE-Conversation-ID": chat, "X-ICE-Events": "1" }, body: JSON.stringify({ model: "ice-proxy", stream: true, messages: [{ role: "user", content: text }] }) });
+    const r = await fetch("/v1/chat/completions", { method: "POST", signal: stop.signal, headers: { "Content-Type": "application/json", "X-ICE-Conversation-ID": chat, "X-ICE-Events": "1" }, body: JSON.stringify({ model: "ice-proxy", stream: true, messages: [{ role: "user", content: files.length ? [{ type: "text", text }, ...files.map(asPart)] : text }] }) });
     if (!r.ok) throw new Error((await r.text()).slice(0, 300));
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     for (let part; !(part = await reader.read()).done;) {
@@ -87,6 +101,7 @@ async function send(text) {
         const data = JSON.parse(line.slice(6));
         if (event === "memories") { got = data; chat = data.conversation_id; }
         else if (event === "looking_again") answer.textContent = "Not in what I remembered at first. Looking again for " + data.for.join(", ") + " …";
+        else if (event === "reading_files") answer.textContent = "This model cannot see. ICE is putting " + data.names.join(", ") + " into words …";
         else if (event === "degraded" && !words) answer.textContent = "ICE got no answer from the model (" + data.reason + ").";
         else if (!event) { words += data.choices?.[0]?.delta?.content ?? ""; if (words) show(answer, words); down(); }
       }
@@ -95,7 +110,10 @@ async function send(text) {
   } catch (e) { answer.textContent = e.name === "AbortError" ? words + "\n(stopped)" : "Something went wrong: " + e.message; }
   finally { stop = null; $("go").textContent = "Send"; down(); setTimeout(list, 800); }
 }
-$("ask").onsubmit = e => { e.preventDefault(); if (stop) return stop.abort(); const t = $("text").value.trim(); if (t) { $("text").value = ""; send(t); } };
+$("ask").onsubmit = e => { e.preventDefault(); if (stop) return stop.abort(); const t = $("text").value.trim(), files = sending; if (t || files.length) { $("text").value = ""; sending = []; waiting(); send(t, files); } };
+$("add").onclick = () => $("pick").click(); $("pick").onchange = () => { add([...$("pick").files]); $("pick").value = ""; };
+$("text").onpaste = e => { if (e.clipboardData.files.length) { e.preventDefault(); add([...e.clipboardData.files]); } };
+document.ondragover = e => e.preventDefault(); document.ondrop = e => { e.preventDefault(); add([...e.dataTransfer.files]); };
 $("text").onkeydown = e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!stop) $("ask").requestSubmit(); } };
 $("new").onclick = () => open(null); let wait; $("find").oninput = () => { clearTimeout(wait); wait = setTimeout(list, 250); };
 open(null);

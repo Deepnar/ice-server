@@ -50,7 +50,7 @@ from src.memory.models import (
     SessionReplay,
     SessionSummary,
 )
-from src.services import feedback
+from src.services import attachments, feedback
 from src.services.errors import ConflictError, NotFoundError, ValidationError
 
 logger = structlog.get_logger("ice.services.conversations")
@@ -303,6 +303,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
             EpisodicMemory.conversation_id == conv_uuid).delete(
             synchronize_session=False)
     feedback.forget(db, turn_ids, conv_uuid)
+    attachments.forget(db, turn_ids)
     db.query(ColdStorage).filter_by(conversation_id=conv_uuid).delete(
         synchronize_session=False)
 
@@ -460,6 +461,7 @@ def apply_forget(db: Session, item_content: dict) -> dict:
             EpisodicClusterLink.episodic_id.in_(turn_ids)).delete(
             synchronize_session=False)
         feedback.forget(db, turn_ids)
+        attachments.forget(db, turn_ids)
         deleted_turns = db.query(EpisodicMemory).filter(
             EpisodicMemory.id.in_(turn_ids)).delete(
             synchronize_session=False)

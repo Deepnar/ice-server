@@ -237,6 +237,10 @@ def evaluate_turn(batch_id: str, prompt: str, response: str,
         if not turn:
             raise RuntimeError(f"turn for batch {batch_id} not visible yet")
 
+        from src.services import attachments
+        seen = attachments.learn(db, turn, shared_embedder)      # what its pictures show, before anything is learned from it
+        prompt = "\n\n".join(filter(None, [prompt, seen]))
+
         already_evaluated = db.query(IdempotencyKey).filter_by(
             key=idempotency_key).first() is not None
 

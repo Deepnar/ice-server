@@ -7,6 +7,7 @@ from sqlalchemy import text
 
 from src.api.config import settings
 from src.api.db import engine
+from src.ingestion import media
 from src.paths import resolve
 from src.services.errors import ValidationError
 from src.setup_models import MODELS, cached
@@ -52,6 +53,11 @@ def _ollama():
     rows = [_row("Ollama", True, f"{len(tags)} models")]
     for role, name in (("background model", settings.background_model_name), ("answering model", settings.default_fallback_model)):
         rows.append(_row(role, name in have, name if name in have else f"{name} is not installed", f"ollama pull {name}"))
+    for what, ability in (("pictures and scans", "vision"), ("sound and video", "audio")):
+        try:
+            rows.append(_row(what, True, f"read by {media.reader(ability)}"))
+        except media.CannotRead as exc:
+            rows.append(_row(what, False, str(exc), "ollama pull gemma4:e4b, then set reading_model to it"))
     return rows
 
 

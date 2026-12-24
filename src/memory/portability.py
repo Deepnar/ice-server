@@ -23,6 +23,7 @@ empty store by default (``merge=True`` skips existing ids) → re-embed pass
 context_payload regeneration sweep went with CODEX_V4: facts are self-contained.)
 """
 
+import base64
 import json
 import uuid
 from datetime import date, datetime, timezone
@@ -48,6 +49,8 @@ def _ser(value):
         return str(value)
     if isinstance(value, (datetime, date)):
         return value.isoformat()
+    if isinstance(value, (bytes, memoryview)):
+        return base64.b64encode(value).decode()
     if isinstance(value, (list, tuple)):
         return [_ser(v) for v in value]
     if hasattr(value, "tolist"):          # numpy vector (with_vectors=True)
@@ -119,13 +122,15 @@ def export_store(db, out_dir, with_vectors: bool = False) -> dict:
 
 def _converter_for(column):
     """Parse JSONL strings back into the column's python type."""
-    from sqlalchemy import ARRAY, Date, DateTime
+    from sqlalchemy import ARRAY, Date, DateTime, LargeBinary
     from sqlalchemy.dialects.postgresql import UUID as PgUUID
     ctype = column.type
     if isinstance(ctype, PgUUID):
         return lambda v: uuid.UUID(v) if v is not None else None
     if isinstance(ctype, DateTime):
         return lambda v: datetime.fromisoformat(v) if v is not None else None
+    if isinstance(ctype, LargeBinary):
+        return lambda v: base64.b64decode(v) if v is not None else None
     if isinstance(ctype, Date):
         return lambda v: date.fromisoformat(v) if v is not None else None
     if isinstance(ctype, ARRAY) and isinstance(ctype.item_type, PgUUID):
@@ -245,7 +250,7 @@ def import_store(db, in_dir, merge: bool = False, skip_reembed: bool = False,
                     backfill.append(
                         {**{pk: row[pk] for pk in pk_cols}, **stripped})
                 batch.append(row)
-                if len(batch) >= 500:
+                if len(batch) >= (20 if table.name == "attachments" else 500):      # each of its rows holds a whole picture
                     _flush(batch)
                     batch = []
         _flush(batch)

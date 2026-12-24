@@ -41,6 +41,7 @@ from src.api.memory_decision import (
 )
 from src.api.memory_preparation import prepare_memory_context
 from src.api.prompt_assembler import bookmarked_turn_texts, memory_text
+from src.api.pictures import blind, prepare_files, sees
 from src.api.routers import app as app_router
 from src.api.routers import chats, commands, facts, graph, memory_slots, projects, user_control
 from src.api.routers import providers as providers_router
@@ -49,7 +50,7 @@ from src.classifier.classifier import PyTorchClassifier
 from src.memory.conversation_stats import conversation_pressure
 from src.memory.models import Conversation, EpisodicMemory, MemorySlot
 from src.memory.session import resolve_session_id
-from src.memory.source import chat_provenance
+from src.memory.source import chat_provenance, exchange_text
 from src.memory.tokens import count_messages as count_tokens_messages
 from src.memory.usage import evidence_after_eviction, record_graph_access
 from src.model_registry.registry import (
@@ -60,7 +61,7 @@ from src.model_registry.registry import (
 )
 from src.model_registry.runtime_probe import log_window_truth, serving_window, where_it_runs
 from src.retrieval.timescope import detect_timescope, to_scope_dict
-from src.services import chat_memory, providers
+from src.services import attachments, chat_memory, providers
 from src.services.scoping import resolve_retrieval_scope
 
 PAGE = Path(__file__).resolve().parents[1] / "web" / "index.html"
@@ -256,6 +257,7 @@ async def store_turn_async(
     predicted_prompt_tokens: int = 0,
     generation_state: Optional[dict] = None,
     memories: Optional[list] = None,
+    files: Optional[list] = None,
 ):
     """Async post-flight task.
 
@@ -330,7 +332,7 @@ async def store_turn_async(
                     final_model=model_used)
 
     await store_exchange(correlation_id, user_message, full_assistant_text, conversation_id, topic_tags, intent_tags, context_reliance,
-                         model_used, is_private, memories)
+                         model_used, is_private, memories, files)
 
 
 def exchange_key(correlation_id: str, user_message: str) -> str:
@@ -344,13 +346,17 @@ def exchange_id(key: str) -> uuid.UUID:
 
 async def store_exchange(correlation_id: str, user_message: str, full_assistant_text: str, conversation_id: uuid.UUID, topic_tags: list,
                          intent_tags: list, context_reliance: str, model_used: str = "", is_private: bool = False,
-                         memories: Optional[list] = None) -> Optional[str]:
+                         memories: Optional[list] = None, files: Optional[list] = None) -> Optional[str]:
     """Keep one finished exchange and queue what is learned from it. Its id, or None when it could not be kept (said in the log)."""
     log = logger.bind(correlation_id=correlation_id)
 
+    # What its files show is written into it now when that is known already, and otherwise before anything is learned from it (attachments.learn).
+    files = files or []
+    seen = attachments.as_text([f for f in files if f.says or f.kind == "document"])
+
     # 2. Offload CPU-heavy tensor tasks to avoid event loop starvation
     embedding = await asyncio.to_thread(
-        classifier.embedder.encode, user_message, convert_to_tensor=False
+        classifier.embedder.encode, "\n".join(filter(None, [user_message, seen])), convert_to_tensor=False
     )
     embedding_list = (
         embedding.tolist() if hasattr(embedding, "tolist") else list(embedding)
@@ -382,8 +388,8 @@ async def store_exchange(correlation_id: str, user_message: str, full_assistant_
             context_reliance=context_reliance,
             entropy_score=None,          # set by Post‑Flight Evaluator
             lossless_flag=None,          # NULL = not yet evaluated
-            raw_text=f"User: {user_message}\n\nAssistant: {full_assistant_text}",
-            source_spans=chat_provenance(user_message, full_assistant_text),
+            raw_text=exchange_text(user_message, full_assistant_text, seen),
+            source_spans=chat_provenance(user_message, full_assistant_text, seen),
             memories_used=memories or None,
             summary_text=None,
             embedding=embedding_list,
@@ -392,6 +398,7 @@ async def store_exchange(correlation_id: str, user_message: str, full_assistant_
             id=exchange_id(idempotency_key),
         )
         write_db.add(turn)
+        attachments.keep(write_db, turn, files)
         write_db.commit()
         log.info("turn_stored", episodic_id=str(turn.id), session_id=str(session_id))
 
@@ -478,6 +485,9 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     if not only_memory and client_chat.is_apps_own_job(request.headers, asked):
         log.info("apps_own_job", stored=False)
         return await pass_through(db, messages, model_name, streamed)
+
+    with service_errors():
+        files = await asyncio.to_thread(attachments.opened, asked.content)
 
     look_in = body.get("look_in") or []            # chats the person named for this message
     if look_in:
@@ -609,6 +619,17 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         local_ollama = True
     db.commit()  # persist the stickiness state (shift counter + sticky model)
 
+    # Files: a picture goes to the model itself when it can see; everything else, and that picture for one that cannot, goes to it in words.
+    pictures = [f for f in files if f.kind == "picture"]
+    can_see = await asyncio.to_thread(sees, model_name, other) if pictures else None
+    if files:
+        with service_errors():
+            told = "\n\n".join(filter(None, [user_message, await prepare_files(db, core, conversation_id, files, can_see)]))
+    else:
+        told = user_message
+    shown = pictures if can_see is not False else []
+    picture_room = sum(p.tokens for p in shown)
+
     # C16: total context budget from the window the SERVER actually allocated,
     # falling back to the registry's claim. Those two disagreed by 2x on a live
     # model — the registry said 64,000, the runner had allocated 32,768, and
@@ -626,14 +647,14 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     # on the turn where someone pastes 10,000 words, ICE added its full memory
     # allowance ON TOP, which is precisely the case where stopping matters most.
     memory_budget = effective_memory_budget(
-        total_budget, user_message,
-        generation_reserve=settings.context_generation_reserve,
+        total_budget, told,
+        generation_reserve=settings.context_generation_reserve + picture_room,
         floor=settings.context_budget_floor)
     if memory_budget < total_budget:
         log.info("budget_after_question", total=total_budget,
                  memory=memory_budget,
                  question_tokens=total_budget - memory_budget
-                 - settings.context_generation_reserve)
+                 - settings.context_generation_reserve - picture_room, picture_tokens=picture_room)
     total_budget = min(memory_budget, body["memory_tokens"]) if body.get("memory_tokens") else memory_budget
 
     # ── Retrieval & prompt assembly ──
@@ -693,9 +714,9 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     def remember(session, slots, again=None):
         return prepare_memory_context(
             db=session, classifier=classifier, classification=result,
-            conversation_id=conversation_id, user_message=user_message, scope=scope,
+            conversation_id=conversation_id, user_message=told, scope=scope,
             turn_count=turn_count, total_tokens=total_tokens, total_budget=total_budget,
-            serving_window=effective_window, base_retrieve=mem_decision.retrieve,
+            serving_window=max(1, effective_window - picture_room) if effective_window else effective_window, base_retrieve=mem_decision.retrieve,
             memory_slots=slots, bookmarked_texts=bookmarked_texts,
             session_start_text=session_start_text, constraints_text=constraints_text, again=again)
 
@@ -755,6 +776,15 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
 
     answers_where = other.where if other else await asyncio.to_thread(where_it_runs, model_name, generation_base_url)
 
+    def with_earlier(given: list, tokens: int) -> list:
+        """The pictures of this message, after those from before that belong to it. A model that cannot see gets none: it has them in words."""
+        room = (effective_window or 16_000) - int(tokens * settings.token_count_safety_margin) - settings.context_generation_reserve - picture_room
+        with SessionLocal() as session:
+            before = attachments.earlier(session, conversation_id, given, room, this_chat_only) if can_see is not False else []
+        return [*before, *pictures] if (before or pictures) and sees(model_name, other) is not False else []
+
+    shown = await asyncio.to_thread(with_earlier, memories, prompt_tokens)
+
     this = {"conversation_id": str(conversation_id), "message_id": str(exchange_id(exchange_key(correlation_id, user_message)))}
 
     def look_wider(words: list) -> tuple:
@@ -766,13 +796,13 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
             return found.prepared.messages, used_memories(session, pieces, " ".join([user_message, *words])), about_the_search(found, pieces)
 
     async def generate():
-        nonlocal model_to_use, to_send
+        nonlocal model_to_use, to_send, shown, told, messages, can_see
 
         async def forward(model: str, base_url: str, native: bool,
                           window: int | None, segment: list[str]):
             sent = other if other is not None and model == other.name else None
             request_spec = build_generation_request(
-                sent.model if sent else model, to_send, count_tokens_messages(to_send), window, base_url, native,
+                sent.model if sent else model, attachments.with_pictures(to_send, shown), count_tokens_messages(to_send) + sum(p.tokens for p in shown), window, base_url, native,
                 providers.headers(sent.key) if sent else None, sent is not None)
             generation_state["prompt_tokens"] = count_tokens_messages(to_send)
             timeout = httpx.Timeout(settings.foreground_read_timeout_seconds,
@@ -831,21 +861,42 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
                 def answering():
                     return stopping.until_stopped(forward(model_to_use, generation_base_url, local_ollama, effective_window, primary_segment), stop_asked)
 
-                wish = []
-                if may_look:
-                    to_send = look_again.offered(messages)
-                async for chunk in look_again.answer_or_wish(answering(), wish, user_message) if may_look else answering():
-                    yield chunk
-                if wish and not stop_asked.is_set():
-                    primary_segment.clear()        # the wish is not part of the answer
-                    yield sse_event("looking_again", {"for": wish})
-                    wider, found, about = await asyncio.to_thread(look_wider, wish)
-                    log.info("looked_again", searches=len(wish), found=about["found"], given=about["given"])
-                    memories[:] = found            # what is kept beside the answer
-                    yield sse_event("memories", {**this, "memories": found, "search": {**about, "again_for": wish}})
-                    to_send = look_again.with_note(wider, look_again.looked(wish))
-                    async for chunk in answering():
+                async def asking():
+                    nonlocal to_send, shown
+                    wish = []
+                    if may_look:
+                        to_send = look_again.offered(messages)
+                    async for chunk in look_again.answer_or_wish(answering(), wish, user_message) if may_look else answering():
                         yield chunk
+                    if wish and not stop_asked.is_set():
+                        primary_segment.clear()        # the wish is not part of the answer
+                        yield sse_event("looking_again", {"for": wish})
+                        wider, found, about = await asyncio.to_thread(look_wider, wish)
+                        log.info("looked_again", searches=len(wish), found=about["found"], given=about["given"])
+                        memories[:] = found            # what is kept beside the answer
+                        yield sse_event("memories", {**this, "memories": found, "search": {**about, "again_for": wish}})
+                        shown = await asyncio.to_thread(with_earlier, found, count_tokens_messages(wider))
+                        to_send = look_again.with_note(wider, look_again.looked(wish))
+                        async for chunk in answering():
+                            yield chunk
+
+                try:
+                    async for chunk in asking():
+                        yield chunk
+                except UpstreamGenerationError as e:
+                    if not shown or primary_segment or (other is None or other.native) or e.status_code not in (400, 404, 415, 422, 500, 501):      # Ollama's OpenAI address says 500 to a picture
+                        raise
+                    log.warning("pictures_refused", model=model_to_use, status=e.status_code)
+                    yield sse_event("reading_files", {"names": [p.name for p in pictures]})
+                    shown, can_see = [], False
+                    if pictures:
+                        in_words = await prepare_files(None, core, conversation_id, pictures, False)
+                        told = "\n\n".join([told, in_words])
+                        messages = [*messages[:-1], {**messages[-1], "content": messages[-1]["content"] + "\n\n" + in_words}]
+                    to_send = messages if deeper is None else look_again.with_note(messages, look_again.looked(deeper))
+                    async for chunk in asking():
+                        yield chunk
+                    blind.add((other.url, other.model))      # with words it answered: that model takes no pictures there, and gets words from here on
             except (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
                 if other is not None:              # the person chose it: another model does not answer in its name
                     log.warning("provider_timeout", model=model_to_use, error_type=type(e).__name__)
@@ -857,6 +908,9 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
                 model_to_use = get_fallback_model()
                 generation_state["model_used"] = model_to_use
                 to_send = messages
+                if shown and not await asyncio.to_thread(sees, model_to_use, None):
+                    shown = []
+                    to_send = look_again.with_note(messages, "\n\nA picture came with this message that you cannot see. Say so, and answer what you can without it.")
                 yield sse_event("generating", {"model": model_to_use})
                 fallback_segment: list[str] = []
                 raw_stream_segments.append(fallback_segment)
@@ -919,6 +973,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         predicted_prompt_tokens=prompt_tokens,
         generation_state=generation_state,
         memories=memories,
+        files=files,
     )
     return await respond(generate(), model_to_use, streamed, conversation_id, with_events)
 
@@ -938,6 +993,7 @@ class Finished(BaseModel):
     message: str = Field(min_length=1, pattern=r"\S")
     answer: str = Field(min_length=1, pattern=r"\S")
     model: str = ""
+    files: list[dict] = []                              # pictures and sound the person sent with it, as parts of a chat message ({"type": "image", "name", "mimeType", "data"})
     memories: Optional[list[dict]] = None               # as /memory/recall gave them, to show beside the answer later
 
 
@@ -972,9 +1028,11 @@ async def keep_exchange(done: Finished, db: Session = Depends(get_db)):
     kept = db.query(EpisodicMemory.id).filter_by(idempotency_key=exchange_key(own_id, asked.message)).first()
     if kept:
         return {"id": str(kept.id), "already_kept": True}
+    with service_errors():
+        files = [f for f in await asyncio.to_thread(attachments.opened, done.files) if f.kind != "document"]
     result = await asyncio.to_thread(classifier.classify, asked.message, conversation_id=str(conv.id))
     stored = await store_exchange(own_id, asked.message, done.answer.strip(), conv.id, result.topic_tags, result.intent_tags, result.context_reliance,
-                                  done.model, conv.memory_scope_type == "none", done.memories)
+                                  done.model, conv.memory_scope_type == "none", done.memories, files)
     if stored is None:
         return JSONResponse({"error": "The exchange could not be kept; send it again."}, status_code=503)
     client_chat.ended(asked.message, done.answer)
