@@ -105,6 +105,22 @@ def choose_memory(chat_id: str, body: Memory, db: Session = Depends(get_db)):
                                   leave_out_chats=left.chats, leave_out_subjects=left.subjects, used_elsewhere=body.used_elsewhere)
 
 
+class Branch(BaseModel):
+    instead_of: Optional[str] = None         # the message another one takes the place of
+    after: Optional[str] = None              # or: go on after this message
+    new_chat: bool = False                   # a chat of its own; otherwise another version of this chat
+    id: Optional[str] = None                 # the app's own id for it, if it has one
+
+
+@router.post("/{chat_id}/branch")
+def branch(chat_id: str, body: Branch, db: Session = Depends(get_db)):
+    """Go on from an earlier place in a chat. Sending a message with `instead_of` does this by itself; this is for an app whose own agent answers."""
+    with service_errors():
+        made = chats.branch(db, client_chat.named({"X-ICE-Conversation-ID": chat_id}), instead_of=body.instead_of, after=body.after, new_chat=body.new_chat,
+                            new_id=client_chat.named({"X-ICE-Conversation-ID": body.id}) if body.id else None)
+        return chats.chat_messages(db, str(made.id))
+
+
 @router.get("/{chat_id}")
 def chat(chat_id: str, limit: int = 100, before: str = "", db: Session = Depends(get_db)):
     with service_errors():

@@ -18,7 +18,7 @@ nav button, nav input { width: 100%; margin-bottom: .5rem; text-align: left; }
 #talk { overflow-y: auto; padding: 1.5rem max(1.25rem, calc(50% - 24rem)); }
 .me, .ice { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0 0 1rem; } .me { background: var(--mine); border-radius: .75rem; padding: .625rem .875rem; margin-left: 15%; }
 details { color: var(--soft); font-size: .875rem; margin: -.5rem 0 1.5rem; } details p { white-space: pre-wrap; overflow-wrap: anywhere; border-top: 1px solid var(--line); padding-top: .5rem; margin: .5rem 0; }
-small { display: block; } .act { font-size: .8125rem; padding: .125rem .5rem; margin: .25rem .375rem 0 0; }
+small { display: block; } .turn { color: var(--soft); font-size: .8125rem; text-align: right; margin: -.75rem 0 1rem; } .turn button { border-color: transparent; background: none; color: inherit; padding: .125rem .375rem; } .turn button:disabled { opacity: .4; cursor: default; } .me textarea { width: 100%; } .act { font-size: .8125rem; padding: .125rem .5rem; margin: .25rem .375rem 0 0; }
 .files { display: flex; flex-wrap: wrap; gap: .5rem; } .files img { max-width: 14rem; max-height: 10rem; border-radius: .5rem; } #sending { grid-column: 1 / -1; } #sending:empty { display: none; }
 form { display: grid; grid-template-columns: auto 1fr auto; gap: .5rem; padding: .75rem max(1.25rem, calc(50% - 24rem)) 1rem; } textarea { resize: none; field-sizing: content; min-height: 2.75rem; max-height: 40dvh; }
 pre { white-space: pre-wrap; background: var(--side); border: 1px solid var(--line); border-radius: .5rem; padding: .625rem; margin: .25rem 0; } code, pre { font: .875em ui-monospace, monospace; }
@@ -30,7 +30,7 @@ pre { white-space: pre-wrap; background: var(--side); border: 1px solid var(--li
 <main><div id="talk" aria-live="polite"></div><form id="ask"><div id="sending" class="files"></div><input id="pick" type="file" multiple hidden><button id="add" type="button" aria-label="Add pictures, sound or documents">+</button><textarea id="text" rows="1" placeholder="Write to ICE" aria-label="Your message" autofocus></textarea><button id="go">Send</button></form></main>
 <script type="module">
 const $ = id => document.getElementById(id), talk = $("talk");
-let chat = null, stop = null;
+let chat = null, whole = null, stop = null;             // the version that is open, and the chat it belongs to
 const el = (tag, cls, text = "") => { const e = document.createElement(tag); if (cls) e.className = cls; e.textContent = text; return e; };
 const say = (cls, text) => talk.appendChild(el("div", cls, text));
 // the marks models write with, as text nodes and elements only: nothing in an answer is ever read as HTML
@@ -39,13 +39,14 @@ function show(box, text) {
     : part.replace(/^#{1,6} (.*)$/gm, "**$1**").replace(/^(\s*)[*-] +/gm, "$1• ").split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/).map((t, j) => j % 2 ? (t[0] === "`" ? el("code", "", t.slice(1, -1)) : el("b", "", t.slice(2, -2))) : new Text(t))));
 }
 let sending = [];
+const dataUrl = blob => new Promise((done, bad) => { const r = new FileReader(); r.onload = () => done(r.result); r.onerror = bad; r.readAsDataURL(blob); });
 // a file as it stands in a chat: a picture itself, anything else by its name
 const file = (name, picture, does) => { const e = picture ? el("img") : el(does ? "button" : "span", "act", name); if (picture) { e.src = picture; e.alt = name; } if (does) { e.type = "button"; e.title = "Take out " + name; e.onclick = does; } return e; };
 const withFiles = (box, files) => { if (files?.length) { const row = el("div", "files"); row.append(...files.map(f => file(f.name, f.kind === "picture" && (f.url ?? "/chats/files/" + f.id)))); box.append(row); } return box; };
 const waiting = () => $("sending").replaceChildren(...sending.map(f => file(f.name, f.kind === "picture" && f.url, () => { sending = sending.filter(g => g !== f); waiting(); })));
 async function add(files) {
   for (const f of files) {
-    const url = await new Promise((done, bad) => { const r = new FileReader(); r.onload = () => done(r.result); r.onerror = bad; r.readAsDataURL(f); });
+    const url = await dataUrl(f);
     sending.push({ name: f.name, url, kind: f.type.startsWith("image/") ? "picture" : f.type.startsWith("audio/") ? "sound" : "document" });
   }
   waiting(); $("text").focus();
@@ -72,24 +73,47 @@ function used(memories, message, search, rating) {
     act("Not right", async () => { const note = prompt("What is true instead? You can leave this empty."); if (note === null) return; await put(`/chats/messages/${message}/rating`, { verdict: "wrong", note }); return "Marked as not right"; }),
     act("Look further", async () => { if (!stop) send("/deeper"); }));
 }
+// under each message: its other versions, and what makes one
+function turn(box, m) {
+  const row = el("div", "turn"), v = m.versions, does = (label, text, f) => { const b = el("button", "", text); b.type = "button"; b.title = label; b.setAttribute("aria-label", label); b.onclick = () => { if (!stop) f(); }; row.append(b); return b; };
+  if (v) {
+    does("The version before", "‹", () => open(v.chats[v.this - 2])).disabled = v.this < 2;
+    row.append(`${v.this} of ${v.chats.length}`);
+    does("The next version", "›", () => open(v.chats[v.this])).disabled = v.this >= v.chats.length;
+  }
+  const files = async () => { for (const f of m.files ?? []) f.url ??= await dataUrl(await (await fetch("/chats/files/" + f.id)).blob()); return m.files ?? []; };
+  does("Edit this message; what is there now stays as another version", "Edit", () => {
+    const t = el("textarea"), old = [...box.childNodes], back = () => box.replaceChildren(...old);
+    t.value = m.user; t.setAttribute("aria-label", "Edit your message");
+    const save = act("Send", async () => { const said = t.value.trim(); if (said) send(said, await files(), { of: m.id, at: box }); }), leave = act("Cancel", back);
+    t.onkeydown = e => { if (e.key === "Escape") back(); if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); save.click(); } };
+    box.replaceChildren(t, save, leave); t.focus();
+  });
+  does("Answer this message again; the answer there now stays as another version", "Answer again", async () => send(m.user, await files(), { of: m.id, at: box }));
+  does("Start a new chat that begins with everything up to here", "New chat from here", async () => open((await put(`/chats/${chat}/branch`, { after: m.id, new_chat: true }, "POST")).id));
+  box.after(row);
+}
 async function list() {
   const rows = await get("/chats?search=" + encodeURIComponent($("find").value));
-  $("chats").replaceChildren(...rows.map(c => { const b = el("button", "", c.title || "Untitled"); b.title = c.title || ""; b.setAttribute("aria-current", c.id === chat); b.onclick = () => open(c.id); return b; }));
+  $("chats").replaceChildren(...rows.map(c => { const b = el("button", "", c.title || "Untitled"); b.title = c.title || ""; b.setAttribute("aria-current", c.chat === whole); b.onclick = () => open(c.id); return b; }));
 }
 async function open(id) {
-  chat = id; talk.replaceChildren();
-  if (id) for (const m of (await get("/chats/" + id)).messages) { withFiles(say("me", m.user), m.files); show(say("ice", ""), m.assistant); used(m.memories, m.id, null, m.rating); }
+  const now = id && await get("/chats/" + id);
+  chat = id; whole = now?.chat; talk.replaceChildren();
+  if (id) for (const m of now.messages) { const me = withFiles(say("me", m.user), m.files); turn(me, m); show(say("ice", ""), m.assistant); used(m.memories, m.id, null, m.rating); }
   else say("note", "Ask anything. ICE remembers what you tell it, in every chat.");
   down(); list(); $("text").focus();
 }
-async function send(text, files = []) {
-  chat ??= crypto.randomUUID?.() ?? "chat-" + Date.now() + Math.random();
+async function send(text, files = [], instead) {
+  const from = chat;
+  chat ??= crypto.randomUUID?.() ?? "chat-" + Date.now() + Math.random(); whole ??= chat;
   talk.querySelector(".note")?.remove();
+  if (instead) { while (instead.at.nextSibling) instead.at.nextSibling.remove(); instead.at.remove(); }
   withFiles(say("me", text), files); const answer = say("ice", "…"); down();
   let words = "", got = {}, event = "", rest = "";
   stop = new AbortController(); $("go").textContent = "Stop";
   try {
-    const r = await fetch("/v1/chat/completions", { method: "POST", signal: stop.signal, headers: { "Content-Type": "application/json", "X-ICE-Conversation-ID": chat, "X-ICE-Events": "1" }, body: JSON.stringify({ model: "ice-proxy", stream: true, messages: [{ role: "user", content: files.length ? [{ type: "text", text }, ...files.map(asPart)] : text }] }) });
+    const r = await fetch("/v1/chat/completions", { method: "POST", signal: stop.signal, headers: { "Content-Type": "application/json", "X-ICE-Conversation-ID": chat, "X-ICE-Events": "1" }, body: JSON.stringify({ model: "ice-proxy", stream: true, instead_of: instead?.of, messages: [{ role: "user", content: files.length ? [{ type: "text", text }, ...files.map(asPart)] : text }] }) });
     if (!r.ok) throw new Error((await r.text()).slice(0, 300));
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     for (let part; !(part = await reader.read()).done;) {
@@ -107,8 +131,16 @@ async function send(text, files = []) {
       }
     }
     if (got.message_id) used(got.memories, got.message_id, got.search);
-  } catch (e) { answer.textContent = e.name === "AbortError" ? words + "\n(stopped)" : "Something went wrong: " + e.message; }
-  finally { stop = null; $("go").textContent = "Send"; down(); setTimeout(list, 800); }
+  } catch (e) { answer.textContent = e.name === "AbortError" ? words + "\n(stopped)" : "Something went wrong: " + e.message; if (instead && e.name !== "AbortError") answer.append(" ", act("Back to the chat as it was", () => open(from))); }
+  finally { stop = null; $("go").textContent = "Send"; down(); setTimeout(list, 800); if (got.message_id) kept(chat, got.message_id); }
+}
+// once the exchange is kept, it can be edited too
+async function kept(id, message) {
+  for (let i = 0; i < 20 && chat === id && !stop; i++) {
+    await new Promise(r => setTimeout(r, 300));
+    const m = await get("/chats/" + id + "?limit=1").then(c => c.messages[0], () => null);
+    if (m?.id === message && chat === id && !stop) return turn([...talk.querySelectorAll(".me")].pop(), m);
+  }
 }
 $("ask").onsubmit = e => { e.preventDefault(); if (stop) return stop.abort(); const t = $("text").value.trim(), files = sending; if (t || files.length) { $("text").value = ""; sending = []; waiting(); send(t, files); } };
 $("add").onclick = () => $("pick").click(); $("pick").onchange = () => { add([...$("pick").files]); $("pick").value = ""; };

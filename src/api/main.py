@@ -47,6 +47,7 @@ from src.api.routers import chats, commands, facts, graph, memory_slots, project
 from src.api.routers import providers as providers_router
 from src.api.routers.adapter import service_errors
 from src.classifier.classifier import PyTorchClassifier
+from src.memory.branches import said_in
 from src.memory.conversation_stats import conversation_pressure
 from src.memory.models import Conversation, EpisodicMemory, MemorySlot
 from src.memory.session import resolve_session_id
@@ -496,7 +497,9 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
 
     # G26: conversation + scope must resolve BEFORE classification —
     # classify() reads conversation_id for its CL7 context prefix.
-    conversation_id = (await asyncio.to_thread(client_chat.resolve, db, request.headers, asked)).id
+    becomes = exchange_id(exchange_key(correlation_id, user_message))
+    with service_errors():
+        conversation_id = (await asyncio.to_thread(client_chat.resolve, db, request.headers, asked, None if only_memory else becomes, body.get("instead_of"))).id
     stop_asked = None if only_memory else stopping.answering(conversation_id)
 
     # ── Scope from conversation metadata ──
@@ -513,7 +516,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     other = await asyncio.to_thread(providers.find, db, model_name)      # a model on another server, or None
     this_chat_only = is_private_conversation or (other is not None and not other.memories)
     if this_chat_only and not is_private_conversation and not look_in:
-        scope = {"conversation_ids": [str(conversation_id)]}
+        scope = resolve_retrieval_scope(db, conv_row, only_this_chat=True)
 
     # C11: deterministic slash commands — parsed AFTER conversation/scope
     # resolution (they need the conv row) and BEFORE classification (a
@@ -529,6 +532,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         )
         if cmd_result is not None and cmd_result["outcome"] == "send":       # /deeper: a question after all, to be looked for further
             user_message, body["deeper"] = cmd_result["send"], True
+            client_chat.becomes(db, conversation_id, asked, exchange_id(exchange_key(correlation_id, user_message)))
         elif cmd_result is not None:
             told = sse_event("command", {k: cmd_result[k] for k in ("command", "outcome", "ask", "opens")})
             return await respond([told, *command_sse_stream(cmd_result["text"])], "ice-commands", streamed, conversation_id, with_events)
@@ -565,9 +569,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     prev_tags = db.query(
         EpisodicMemory.topic_tags, EpisodicMemory.intent_tags,
         EpisodicMemory.timestamp,
-    ).filter_by(
-        conversation_id=conversation_id
-    ).order_by(EpisodicMemory.timestamp.desc()).first()
+    ).filter(said_in(db, conversation_id)).order_by(EpisodicMemory.timestamp.desc()).first()
 
     topic_overlap = set(result.topic_tags) & set(prev_tags.topic_tags or [] if prev_tags else [])
     intent_overlap = set(result.intent_tags) & set(prev_tags.intent_tags or [] if prev_tags else [])
