@@ -127,7 +127,7 @@ def test_route_native_stream_and_failure_postflight(monkeypatch):
     status["code"] = 400
     failure = asyncio.run(run(failed_id))
     assert "exceed_context_size_error" in failure
-    assert len(enqueued) == 1
+    assert [name for name, _ in enqueued] == ["post_flight", "said_not_true"]
     with SessionLocal() as db:
         assert db.query(EpisodicMemory).filter_by(conversation_id=failed_id).count() == 0
     monkeypatch.setattr(main, "find_best_model", lambda *_a: (
@@ -138,7 +138,7 @@ def test_route_native_stream_and_failure_postflight(monkeypatch):
     assert [req.url.path for req in requests[-2:]] == [
         "/v1/chat/completions", "/api/chat"]
     assert requests[-1].url.host == "localhost"
-    assert enqueued[-1][1]["model_used"] == "controlled-local"
+    assert [kw for name, kw in enqueued if name == "post_flight"][-1]["model_used"] == "controlled-local"
     assert active['count'] == 0
     with SessionLocal() as db:
         assert db.query(EpisodicMemory).filter_by(conversation_id=fallback_id).count() == 1
