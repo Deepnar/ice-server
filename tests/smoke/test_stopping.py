@@ -27,6 +27,7 @@ async def slow_model():
             await asyncio.sleep(seen["reading"])
             for n in range(200):
                 yield json.dumps({"message": {"role": "assistant", "content": f"word{n} "}, "done": False}) + "\n"
+                seen["words"] = n
                 await asyncio.sleep(0.05)
             yield json.dumps({"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop"}) + "\n"
         finally:
@@ -117,7 +118,12 @@ def test_an_app_that_closes_the_connection_stops_it_as_well(ice):
 def test_an_answer_not_streamed_can_be_stopped(ice):
     url, session = ice
     chat = uuid.uuid4()
-    threading.Timer(0.6, lambda: httpx.post(f"{url}/chats/{chat}/stop")).start()
+
+    def stop():
+        while seen.get("words", 0) < 5:
+            time.sleep(0.02)
+        httpx.post(f"{url}/chats/{chat}/stop")
+    threading.Thread(target=stop, daemon=True).start()
     answer = httpx.request(**ask(url, chat)).json()["choices"][0]["message"]["content"]
     assert answer.startswith("word0 ") and "word60 " not in answer
     assert "4417" in stored(session, chat)

@@ -394,6 +394,7 @@ def test_rerank_query_context_matches_the_classifier_prefix(monkeypatch):
         def order_by(self, *_a): return self
         def limit(self, n): self.n = n; return self
         def all(self): return rows[:self.n]
+    monkeypatch.setattr("src.retrieval.orchestrator.said_in", lambda _db, conv: conv == "c1")
     o = HybridRetrievalOrchestrator(NS(query=lambda *_a: Query()), None)
     assert o._rerank_query("what did we pick?", "c1") == "what did we pick?"          # shipped: none
     monkeypatch.setattr(settings, "retrieval_rerank_query_context", "recent")

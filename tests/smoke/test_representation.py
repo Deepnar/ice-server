@@ -111,7 +111,8 @@ def test_chat_budget_cannot_bypass_summary_gate(monkeypatch):
     assert "Enable persistence" not in rendered
 
 
-def test_explicit_recent_read_uses_same_contract():
+def test_explicit_recent_read_uses_same_contract(monkeypatch):
+    monkeypatch.setattr(retrieval_svc, "unheard", lambda _db: SimpleNamespace(messages=[]))
     row = turn(summary_coverage=None)
 
     class Query:
