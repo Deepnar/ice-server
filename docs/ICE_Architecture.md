@@ -1844,6 +1844,38 @@ Two members deserve detail:
 
 **Found on the way:** a private chat never read its own last messages (`_recent_turn_rows` left out every private exchange), so a follow-up question there had no context. It reads them now; an open chat begun from a private one still does not.
 
+### **11.8 Several answers at once, and background work that steps aside (G24, 2026-12-24)**
+
+**What waits for what.** Classifying, searching and assembling run beside each other for every message. Two things on the graphics card take turns: the reranker (`_lock`; the second of two messages sent together waits about five seconds for the first one's memories to be sorted) and Ollama, which writes one answer at a time unless started with `OLLAMA_NUM_PARALLEL`. ICE cannot read or set that; the event `waiting` tells an app that another answer is being written, not that this one certainly waits.
+
+**Nothing holds up the web part.** No query and no request to Ollama is made on the event loop between a message and its stored exchange. A test listens to every statement SQLAlchemy sends and fails when one is sent from the loop: it found the reload of an expired row after a commit, which reading the code had not.
+
+**Background work steps aside.**
+- `message_arrived` / `message_prepared` around the whole preparation, `generation_started` / `finished` around the writing: `runtime.answering`.
+- A model call of a job (`job_runtime()`, a context variable set by `_call`) is watched every 0.1 s. When someone waits for an answer its connection is closed, which makes Ollama stop, and *the same call* is made again once nobody has waited for a second (`let_answers_finish`). The job itself stays where it is: nothing it has written is lost. That is why the claim pass, which has no yield point (2026-10-17), can step aside too.
+- It waits outside the model's lock: the message may need the same model to read a picture. A model call made *for* a message is not in a job and never steps aside.
+- While waiting it looks once a second whether any session waits for a row lock. If so it stands down altogether (`JobYielded`) and is queued again: the lock might be its own, and the one who waits the very answer it waits for.
+- Work that has waited longer than `background_longest_wait_seconds` is not put off again.
+- `JobYielded` is a `BaseException`, like asyncio's `CancelledError`: a worker's `except Exception` cannot turn "stand down" into a default answer. Ten hand-written guards went; the two reconcile questions of `facts.py`, which had none, would have stored "both true".
+
+**The answering model is loaded while the memories are looked up** (`load_ahead`), when the background model or another chat's model has taken its place. Asked for with the smallest size ICE uses, which most answers get; a larger one makes Ollama load again, as before.
+
+**Thinking.** Ollama sends what a model thinks apart from the answer; ICE dropped it, so the person saw nothing for ten to twenty seconds. It is passed on as `reasoning_content`, never stored and never part of the answer. `answer_thinking` (on) or `think: false` for one message turns it off.
+
+**Measured** (RTX 5090 laptop, 24 GB, Qwen3.6-35B answering, gemma4:e4b in the background, thinking off on both sides, one run each):
+
+| First word of the answer after | before | now |
+|---|---|---|
+| a message one second after the background model was loaded | 17.7 s | 8.5 s |
+| a message as it was loaded | 13.4 s | 9.9 s |
+| nothing else going on | 7 to 8 s | 7 to 8 s |
+
+A model that thinks, asked the same: first word 12.7 s after its memories were ready, 1.6 s without thinking. Ollama alone, a short question one second after a long one with 8,000 tokens to read each: first word after 5.4 s with one place, 2.7 s with two; the long answer was done after 6.8 s instead of 4.8. Through ICE, both thinking, a short question seven seconds after a 1,500-word story was asked for in another chat: the model began after 52 s with one place, 15 s with two.
+
+**Not done.** Two chats with two large models that do not fit together still take turns, and Ollama loads each again. A second message in a chat whose first is still being answered does not see that answer: ICE's page waits, T3 Code and Pi queue it. The reranker reads for one message at a time: reading for two at once would make both wait as long as the second does now.
+
+**Validation:** `tests/smoke/test_side_by_side.py`.
+
 ## **12. Coding ICE (E-coding core, 2026-07-18)**
 
 **Added with roadmap E1+E1b+E9+E3+E4+E8 (commit `fe8df63`, migration `c4e9b7d15a20`; folds E2/E6).** ICE's second mode: memory for *projects* — a registered repo root whose code structure, facts, decisions, tasks, and conversations hang off one `projects` row. The governing distinction is **earned vs derived memory**: conversational codex entities remain earned (irreplaceable, decaying, corroborated); everything the coding core writes into the graph is **derived** — regenerable from source, decay-exempt, journal-free (no CodexEvents — a re-parse writing thousands of events would bury T-track's signal), bulk-rebuild safe, and invisible to conversational retrieval unless the query's project is attached. One codex, namespaced — the partition is columns + filters (`codex_entities.project_id`/`source`, `codex_edges.source`), never a second store.

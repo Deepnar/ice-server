@@ -79,6 +79,11 @@ stops using what is not true any more; you can undo that.
 
 ICE answers only to this computer. There is no sign-in yet, so do not open its port to a network.
 
+Several chats can be answered at once. What ICE does by itself leaves the graphics card the moment someone writes, and goes on afterwards. Ollama writes one
+answer at a time unless you tell it otherwise: start it with `OLLAMA_NUM_PARALLEL=2` and two are written side by side (a short question behind a long
+story: 15 seconds until the model begins, instead of 52). That needs some more memory on the card
+(0.3 GB for Qwen3.6-35B, more for most models), and each is then written more slowly than one alone.
+
 ## For apps
 
 | Address | |
@@ -104,6 +109,7 @@ ICE answers only to this computer. There is no sign-in yet, so do not open its p
 | `GET /settings`, `PUT /settings/{name}` | the settings an app may change; a change holds at once and after a restart |
 | `GET /facts` | what ICE believes, and where each fact came from: correct it, remove it, put it back |
 | `GET /graph`, `/graph/entities` | the people, places and things ICE knows: a picture to draw, a list, a page for each; rename one, write a note, merge two that are one, split them again |
+| `think: false` in a chat request (or `reasoning_effort: "none"`) | a model in Ollama that thinks first answers at once instead: with Qwen3.6-35B the first word came about 11 seconds sooner. For every answer: the setting `answer_thinking`. What a model thinks is streamed beside the answer as `reasoning_content` |
 | `GET /background`, `POST /background/run` | what ICE is doing by itself, what waits, when each job ran; do it now. The setting `background_hours` (`22:00-07:00 Asia/Kolkata`) keeps learning to those hours |
 | `GET /export` | every memory in one zip of plain text files. The exact copy that can be put back is `./ice backup` and `./ice restore` |
 | `GET /doctor` | what works and what is missing |
