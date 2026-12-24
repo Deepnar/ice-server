@@ -1605,7 +1605,7 @@ find_best_model(topic_tags, intent_tags, required_tokens=0) iterates the registr
 
 *score = |topic_tags ∩ entry.topic_tags| + |intent_tags ∩ entry.intent_tags| + entry.priority*
 
-Ties resolve to first-seen in JSON dict order. If no model qualifies, get_fallback_model() returns the first confirmed model, else settings.default_fallback_model ("qwen2.5:7b").
+Ties resolve to first-seen in JSON dict order. If no model qualifies, get_fallback_model() returns the first confirmed model, else settings.default_fallback_model.
 
 ### **9.3 Session stickiness**
 
@@ -1712,7 +1712,7 @@ The fields, grouped by concern:
 
 - **Maintenance runtime (C7)**: maintenance_intervals (per-job cadences dict, §8.1), user_active_threshold_seconds (90), idle_burst_seconds (120), auto_finetune (False), finetune_min_curated (20), background_model_name (None ⇒ chat model), bg_timeout_base_seconds (30), **bg_disable_reasoning (True — sends `reasoning_effort="none"` on every background call; without it the whole background layer returns empty content, see §8)**, **job_yield_grace_seconds (10 — a RUNNING job stands down if the user did anything this recently, G4a §8.1)**. (The codex extraction settings — `codex_constrain_shape`, `codex_constrain_relation_enum`, `codex_extraction_max_tokens` and ~50 more — were deleted with the edge extractor, CODEX_V4 2026-10-16; the fact codex's settings are listed in §4 and FEATURE_INVENTORY §3/§8.)
 
-- **Upstream LLM**: ollama_base_url (http://localhost:11434), default_fallback_model (qwen2.5:7b — ⚠ **measured broken on this machine**: degenerate repetition on short and long inputs; it is the floor under four different decisions. It used to be what a wrong working directory silently fell back to; **G31 closed that path 2026-08-08**, but the floor itself is still this model — A12 owns replacing it), background_model_mode (**shared** since C7 — dedicated is the manual power-user path).
+- **Upstream LLM**: ollama_base_url (http://localhost:11434), default_fallback_model (`gemma4:e4b` since 2026-12-24, used when nobody named a model; the installer asks for one. Before: `qwen2.5:7b`, which writes nonsense in Ollama 0.40 with an intact file, on the graphics card and on the processor), background_model_mode (**shared** since C7 — dedicated is the manual power-user path).
 
 - **Entity extraction (A9b)**: background_ner_model (numind/NuNER_Zero; empty string disables it and everything falls back to the micro-NER), background_ner_device (auto), background_ner_threshold (0.5), background_ner_chunk_words (250 coarse whitespace words; each coarse piece is further windowed against the loaded model's own word splitter and max_len, because punctuation can exceed that limit).
 
@@ -1801,6 +1801,22 @@ Two members deserve detail:
 - **Understood from what the person writes** (`src/workers/not_true.py`, job `said_not_true`, after each exchange): the background model gets the memories used last (the 12 best), the answer and the person's next message, writes what the message means, and judges the answer and each memory: holds, changed, never. No words are looked for. Before the *answer* is marked, rather than a memory, a second separate question must agree (`_faulted`): a live try had taken a change of subject for "that is wrong". It runs after the fact writer, so a fact the message replaces is already history; one still in use is taken out of use, an exchange is marked. It applies at once, is listed (`GET /chats/said-not-true`) and can be undone (review queue, `said_not_true`). It never writes in the person's own notes, never overrides their own rating, and does not read private chats. Deleting a chat or a message deletes all of this about it.
 
 **Validation (2026-12-23):** `tests/smoke/test_feedback.py` 10/10, `tests/smoke/test_look_again.py` 18/18. Understanding "that is not true" on gemma4:e4b: 62 made-up replies in several languages and wordings, 57 judged exactly right, no false alarm in the 31 that said nothing of the kind (asked for a *list* of what is untrue instead of one judgement each, the same model left the list empty: 36 of 62).
+
+### **11.6 Pictures, sound and documents in a message (2026-12-24)**
+
+**What arrives.** `services/attachments.py::opened` takes the parts of a message in the forms apps use: OpenAI's (`image_url`, `input_image`, `input_audio`, `file`), Anthropic's (`image` with a `source`) and the agents' (`image`, `audio` with `mimeType` and `data`: ACP, MCP, Pi). ICE fetches nothing from a web address. A picture is made at most `picture_side` (2000) pixels long, which also takes out where and with what it was taken.
+
+**Who sees it.** `api/pictures.py::sees` asks Ollama what the answering model can do. One that sees gets the picture beside the message, with its room taken out of the memory's (`picture_tokens`). For one that does not, the reading model first writes down what is in it, and the prompt says that it cannot see. A server that does not say is tried; when it refuses and then answers with words instead, it gets words from then on, until ICE restarts (Ollama's OpenAI address refuses with 500, others with 400). Sound is always put into words first. A document in a message goes the documents' way (§14) and as much of its beginning as fits half the memory's room is in this prompt; for a scan or a recording the prompt says it is still being read.
+
+**The reading model** (`src/ingestion/media.py`): `reading_model`, or the background model, or the answering one, whichever can; so nothing leaves the computer. gemma4:e4b takes every picture at about 300 tokens, so a page is cut into pieces of at most `PIECE` pixels as it sees them: first between panels or columns, where a band without letters runs from top to bottom, then between lines. Sound goes to Ollama's transcription five minutes at a time; from a video also a still for each time the view changes, at most one every `video_still_seconds`.
+
+**What is remembered.** The answer does not wait. Before anything is learned from the exchange, `attachments.learn` (in `post_flight`) writes what each picture shows, and every word on it, into the exchange as a third part with the role `document`, and embeds it again: a picture's words are searched like all others and never count as something the person said. The file itself is in the table `attachments`, so a backup, an export and a deletion include it.
+
+**Seen again.** With a later message the model gets up to `pictures_from_before` (2) earlier pictures: those of the three best memories used, and those of the last four exchanges of the chat.
+
+*Measured (2026-12-24, gemma4:e4b, RTX 5090 laptop):* a slanted, noisy page of 646 words: 99.5% right in pieces, 82% in one look (323 words); tesseract 94.9 to 95.7%. A page takes about 18 s, a photo under 1 s for its words, a screenshot with five panels 16 to 44 s. Speech: 176 s in 4.7 s, 299 of 308 words, names often misspelled. **That was a computer's voice**; of a person only seven clips of two words were tried (all right), so longer real speech is not measured. *Not done:* HEIC, pictures inside Word files, slides and PDFs that also have text, pictures in imported chats.
+
+**Validation:** `tests/smoke/test_media.py` 20/20, `tests/smoke/test_pictures_in_chat.py` 8/8, `tests/smoke/test_providers.py` 16/16 (a server that refuses pictures).
 
 ## **12. Coding ICE (E-coding core, 2026-07-18)**
 
@@ -1902,11 +1918,13 @@ This replaces `post_flight.py`'s `raw_text.count("Assistant:") >= 3`, one of the
 
 ### **14.5 Formats, and where OCR lives**
 
-Parsers are **pure-python wheels only** (`pypdf`, `python-docx`, `python-pptx`, `openpyxl`, pandas, `beautifulsoup4`) — no system binary, because Track F's end state is one installer. Legacy `.doc`, `.rtf`, `.odt`, `.epub` and images are refused with a message naming what *is* supported. A **scanned PDF is refused loudly** (`no extractable text (N pages, 0 characters)`) rather than ingested as an empty document, since nothing downstream can tell an empty document from a failed one.
+Parsers are **wheels only** (`pypdf`, `python-docx`, `python-pptx`, `openpyxl`, pandas, `beautifulsoup4`; `pypdfium2`, `pillow` and `av` for pictures of pages, pictures and recordings), no program to install beside ICE. Legacy `.doc`, `.rtf`, `.odt`, `.epub` and HEIC are refused with a message naming what *is* supported, and so is a PDF with nothing on it.
+
+**What only a model can read (2026-12-24):** the pages of a PDF that are a picture (fewer than ten words of text and an image on the page), pictures, sound and video. `parse_file` without a `Reading` only counts these pieces (`waiting`, and about how long they take), so sending a file never waits for a model. The job `ingest_document` reads them (`src/ingestion/media.py`, §11.6), one page or five minutes of a recording at a time, and keeps each in `documents.read_so_far`: after a restart, or when the person comes back or other work waits (`step_aside`, the job yields), it goes on after the last piece. A section of a recording is named by its time ("0:00 to 5:00"), and each line in it has its own.
 
 Tabular files (CSV/TSV/XLSX) are ingested as a **described table** — column schema with inferred dtypes, row count, per-column statistics, plus bounded deterministic sample rows — not as row chunks. "This file has a churn_rate column covering 2024, 12k rows" is a fact the graph can hold; twelve thousand row-fragments are noise, and answering *"what was the churn rate in March"* from them is a data query (SQL/pandas), not memory retrieval.
 
-Text extraction sits behind `settings.document_extraction_engine` (`"builtin"` default; `"tika"` / `"docling"` reserved), which is **Open WebUI's shape** — its default extracts embedded text only, and OCR comes from Tika or Docling running as their own containers. Adding OCR is therefore a new branch plus a compose service, owned by Track F.
+Text extraction sits behind `settings.document_extraction_engine` (`"builtin"` default; `"tika"` / `"docling"` reserved and not built).
 
 ### **14.6 Surfaces and validation**
 
