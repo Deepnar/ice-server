@@ -24,8 +24,9 @@ for general knowledge, new tasks and small talk."""
 
 LOOKED = """
 
-You looked in memory again{words}. What was found is above. If what the person asks for is still not in it, do not guess: say in one sentence that you cannot find it, \
-then name up to three of the closest things you do see, each with its date, and ask if one of them is meant."""
+You looked in memory again{words}. What was found is above. If what the person asks for is still not in it, do not guess: say in one sentence that you cannot find it. \
+Only if something above is really about the same thing, name it with its date (three at most) and ask if that is meant; if nothing is, name nothing and ask for a hint, such \
+as when it was or what else was talked about."""
 
 
 def looked(searches: list) -> str:

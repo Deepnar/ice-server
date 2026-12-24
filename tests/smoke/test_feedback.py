@@ -87,12 +87,14 @@ def noticing(app, monkeypatch):
     before = turn(db, here, "where does Priya work", "At a bakery.", 1, used)
     reply, asked = turn(db, here, "not any more", "Thanks.", 2), []
 
+    monkeypatch.setattr(not_true, "_faulted", lambda asked, answer, reply: judge.agrees)
+
     def judge(says):
         monkeypatch.setattr(not_true, "_ask", lambda memories, *rest: asked.append((memories, rest)) or {"reply_means": "She left.", "answer": "holds", "now": "", **{f"memory_{n}": "holds" for n in range(1, len(memories) + 1)}, **says})
         got = not_true.notice(str(reply.id))
         db.expire_all()
         return got
-    judge.__dict__.update(db=db, http=http, here=here, fact=fact, other=other, source=source, before=before, reply=reply, asked=asked)
+    judge.__dict__.update(agrees=True, db=db, http=http, here=here, fact=fact, other=other, source=source, before=before, reply=reply, asked=asked)
     return judge
 
 
@@ -114,6 +116,12 @@ def test_a_reply_that_says_it_changed_takes_the_memory_out_of_use_and_can_be_und
 def test_a_wrong_answer_is_marked_only_when_no_memory_is_to_blame(noticing):
     assert noticing({"answer": "never"}) == {"status": "ok", "facts": 0, "marks": 1}
     assert "is wrong" in marks(noticing.db, [noticing.before.id])[str(noticing.before.id)]
+
+
+def test_a_blamed_answer_is_asked_about_twice_and_a_change_of_subject_marks_nothing(noticing):
+    noticing.agrees = False
+    assert noticing({"answer": "never"}) == {"status": "ok", "facts": 0, "marks": 0} and noticing.db.query(Feedback).count() == 0
+    assert noticing({"memory_3": "never", "answer": "never"})["marks"] == 1          # a memory was judged by itself: no second question
 
 
 def test_nothing_said_changes_nothing_and_the_persons_own_word_stands(noticing):

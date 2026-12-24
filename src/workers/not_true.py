@@ -46,6 +46,20 @@ def _ask(memories: list, asked: str, answer: str, reply: str) -> dict:
     return json.loads(complete_text(done))
 
 
+def _faulted(asked: str, answer: str, reply: str) -> bool:
+    """Asked a second time, alone, before the answer itself is marked: a plain change of subject was once taken for "that is wrong"."""
+    from src.workers.bg_client_factory import bg_timeout, get_bg_client, get_bg_model_name, json_schema
+    from src.workers.completion_text import complete_text
+    fields = {"reply_means": {"type": "string"}, "finds_fault": {"type": "boolean"}}
+    done = get_bg_client().chat.completions.create(
+        model=get_bg_model_name(), temperature=0.0, max_tokens=150, timeout=bg_timeout(150),
+        response_format=json_schema("finds_fault", {"type": "object", "additionalProperties": False, "properties": fields, "required": list(fields)}),
+        messages=[{"role": "system", "content": "A person asked something, got an ANSWER and wrote a REPLY. finds_fault: true if the REPLY says, in any language or wording, that the ANSWER is wrong, "
+                   "out of date or does not work, or reports an error that came from using it. False if it asks for something else, goes on to another subject, or finds no fault."},
+                  {"role": "user", "content": f"THE PERSON ASKED\n{asked[:1500]}\n\nANSWER\n{answer[:3000]}\n\nREPLY\n{reply[:2000]}"}])
+    return json.loads(complete_text(done))["finds_fault"]
+
+
 def notice(message_id: str) -> dict:
     """The job: *message_id* is the exchange whose question may be such a reply."""
     if not settings.notice_not_true:
@@ -64,7 +78,8 @@ def notice(message_id: str) -> dict:
         got = _ask(used, said(before, "user"), said(before, "assistant"), said(turn, "user") or turn.raw_text)
         now, marks, facts, about = " ".join(got["now"].split())[:500], [], [], []
         untrue = {n: got[f"memory_{n}"] for n in range(1, len(used) + 1) if got[f"memory_{n}"] != "holds"}
-        if not untrue and got["answer"] != "holds":              # the answer itself is only to blame when no memory is
+        if (not untrue and got["answer"] != "holds"              # the answer itself is only to blame when no memory is
+                and _faulted(said(before, "user"), said(before, "assistant"), said(turn, "user") or turn.raw_text)):
             untrue = {0: got["answer"]}
         for n, how in untrue.items():
             verdict = "changed" if how == "changed" else "wrong"
