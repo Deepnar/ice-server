@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from src.api.config import settings
 from src.classifier.schemas import ClassificationResult
+from src.memory.branches import said_in
 from src.memory.feedback import disowned_facts, left_out, with_marks
 from src.memory.conversation_notes import indexed_parts, note_matches, render_note
 from src.memory.models import (
@@ -366,12 +367,12 @@ class HybridRetrievalOrchestrator:
                 if fragment.source_batch_id else None
             if not turn:
                 return 0.0
-            total = self.db.query(EpisodicMemory).filter_by(conversation_id=conv_id).count()
+            here = said_in(self.db, conv_id)
+            total = self.db.query(EpisodicMemory).filter(here).count()
             if total <= settings.retrieval_recency_min_turns:
                 return 0.0
             newer_count = self.db.query(EpisodicMemory).filter(
-                EpisodicMemory.conversation_id == conv_id,
-                EpisodicMemory.timestamp > turn.timestamp
+                here, EpisodicMemory.timestamp > turn.timestamp
             ).count()
             recency_pct = newer_count / total
             if recency_pct < settings.retrieval_recent_top_pct:
@@ -556,7 +557,7 @@ class HybridRetrievalOrchestrator:
             logger.info("wide_net_fallback_triggered",
                         topic_confidence=round(topic_conf, 3),
                         intent_confidence=round(intent_conf, 3))
-            final = with_marks(self.db, self._wide_net_fallback(classification, prompt_embedding, conversation_id, scope))
+            final = with_marks(self.db, self._wide_net_fallback(classification, prompt_embedding, conversation_id, scope), conversation_id)
             if not defer_exposure:
                 self.record_exposure(final)
             return final
@@ -706,7 +707,7 @@ class HybridRetrievalOrchestrator:
         # the configured score, not score+0.15).
         if not defer_exposure:
             self._resurrect_cold_hits(final)
-        final = with_marks(self.db, final)
+        final = with_marks(self.db, final, conversation_id)
 
         return final
 
@@ -839,7 +840,7 @@ class HybridRetrievalOrchestrator:
             """
 
     def _exclusion_filters(self, scope, conv_column="conversation_id",
-                           id_column="episodic_memory.id", *, membership_column=None):
+                           id_column="episodic_memory.id", *, membership_column=None, exchange_column=None):
         """C6: the negated scope — "keep this memory, stop retrieving it".
 
         The middle ground that never existed between C6's add-to-scope and
@@ -848,10 +849,15 @@ class HybridRetrievalOrchestrator:
         (user decision 2026-07-28), so an exclusion has no hidden precondition.
 
         *id_column* None skips the cluster arm — cold_storage rows carry no
-        episodic_cluster_links. Returns (sql_snippet, params)."""
+        episodic_cluster_links; *exchange_column* is then the exchange's own id.
+        `exclude_message_ids`: exchanges of another version of a chat
+        (src/memory/branches.py). Returns (sql_snippet, params)."""
         sql, params = "", {}
         if not scope:
             return sql, params
+        if scope.get("exclude_message_ids"):
+            sql += f"\n              AND {id_column or exchange_column} <> ALL(CAST(:excl_message_ids AS uuid[]))"
+            params["excl_message_ids"] = scope["exclude_message_ids"]
         excluded_convs = scope.get("exclude_conversation_ids")
         if excluded_convs:
             sql += f"\n              AND {conv_column} <> ALL(:excl_conv_ids)"
@@ -1365,15 +1371,16 @@ class HybridRetrievalOrchestrator:
         excluded = scope.get("exclude_knowledge_conversation_ids")
         if excluded is None:
             excluded = scope.get("exclude_conversation_ids")
-        if not excluded:
+        messages = scope.get("exclude_message_ids")
+        if not excluded and not messages:
             return
         try:
             rows = self.db.execute(
                 text("SELECT batch_id FROM episodic_memory "
-                     "WHERE conversation_id = ANY(:cids) "
+                     "WHERE conversation_id = ANY(:cids) OR id = ANY(CAST(:ids AS uuid[])) "
                      "UNION SELECT batch_id FROM cold_storage "
-                     "WHERE conversation_id = ANY(:cids) AND batch_id IS NOT NULL"),
-                {"cids": [str(c) for c in excluded]}).fetchall()
+                     "WHERE (conversation_id = ANY(:cids) OR id = ANY(CAST(:ids AS uuid[]))) AND batch_id IS NOT NULL"),
+                {"cids": [str(c) for c in excluded or []], "ids": messages or []}).fetchall()
             self._denied_batch_ids = {r.batch_id for r in rows if r.batch_id}
             if not self._denied_batch_ids:
                 return
@@ -1488,6 +1495,11 @@ class HybridRetrievalOrchestrator:
                         "(f.valid_until > :ts_t0 AND f.superseded_by IS NOT NULL))")
         else:
             validity = "f.valid_until IS NULL"
+        now = not time_filter
+        still = frozenset((scope or {}).get("still_true_facts") or ())      # ended only by what was said in another version of a chat
+        if still:
+            validity = validity.replace("f.valid_until IS NULL", "(f.valid_until IS NULL OR f.id = ANY(CAST(:still AS uuid[])))")
+            params["still"] = sorted(still)
         visible = f"""SELECT s.fact_id, s.episodic_id, s.source_batch, e.timestamp
             FROM codex_fact_sources s JOIN ({_SOURCE_ROWS}) e
               ON e.id = s.episodic_id AND e.batch_id = s.source_batch
@@ -1528,7 +1540,7 @@ class HybridRetrievalOrchestrator:
                     text(f"SELECT * FROM ({visible}) v WHERE v.fact_id = ANY(:chosen)"),
                     {**params, "chosen": chosen}):
                 sources.setdefault(fact_id, []).append((str(row_id), str(batch)))
-            current = validity == "f.valid_until IS NULL"
+            current = now
             # The predecessor clause obeys the same visibility as the fact: a
             # replaced fact whose source was deleted, forgotten or is out of
             # scope must not reach the prompt through its successor.
@@ -1544,7 +1556,7 @@ class HybridRetrievalOrchestrator:
             for ident in chosen:
                 fact = self.db.get(CodexFact, ident)
                 previous = self.db.get(CodexFact, earlier[ident]) if ident in earlier else None
-                rendered = self._render_fact(fact, current=current, earlier=previous)
+                rendered = self._render_fact(fact, current=current, earlier=previous, ended=str(ident) not in still)
                 rows = sources.get(ident, [])
                 self._fact_strength[str(ident)] = (fact.support_count or 1, fact.usage or 0.0)
                 fragments.append(ContextFragment(
@@ -1614,11 +1626,11 @@ class HybridRetrievalOrchestrator:
             self._leg_degraded("codex.facts.names", exc)
             return []
 
-    def _render_fact(self, fact, *, current, earlier=None):
+    def _render_fact(self, fact, *, current, earlier=None, ended=True):
         """D1: the sentence is what the model reads; one predecessor clause for a
         fact that replaced another (knowledge-update questions). *earlier* is the
         newest replaced predecessor that is visible under this request's scope."""
-        state = "current" if fact.valid_until is None else f"replaced {fact.valid_until:%Y-%m-%d}"
+        state = "current" if fact.valid_until is None or not ended else f"replaced {fact.valid_until:%Y-%m-%d}"
         rendered = (f"[Fact; {fact.speaker}, {fact.modality}; {fact.mentioned_at:%Y-%m-%d}; {state}] "
                     f"{fact.text}")
         if current and earlier is not None:
@@ -1683,7 +1695,7 @@ class HybridRetrievalOrchestrator:
         from src.classifier import templates
         from src.memory.representation import choose_representation
         try:
-            rows = (self.db.query(EpisodicMemory).filter(EpisodicMemory.conversation_id == conversation_id)
+            rows = (self.db.query(EpisodicMemory).filter(said_in(self.db, conversation_id))
                     .order_by(EpisodicMemory.timestamp.desc()).limit(settings.classifier_context_turns).all())
         except Exception as err:                                  # noqa: BLE001
             logger.warning("rerank_query_context_unavailable", reason=type(err).__name__)
@@ -1890,7 +1902,7 @@ class HybridRetrievalOrchestrator:
             scope, search_conv_id, column="covered_source.conversation_id")
         source_exclusions, exclusion_params = self._exclusion_filters(
             scope, conv_column="covered_source.conversation_id", id_column=None,
-            membership_column="covered_source.cluster_ids")
+            membership_column="covered_source.cluster_ids", exchange_column="covered_source.id")
         source_clusters = self._cluster_filter(scope,
             membership_column="covered_source.cluster_ids")
         # The active conversation identity has a separate SQL name; the scope
@@ -2186,7 +2198,7 @@ class HybridRetrievalOrchestrator:
             return []
 
         conv_filter, conv_params, conv_scoped = self._conv_scope_filter(scope, conv_id)
-        excl_filter, excl_params = self._exclusion_filters(scope, id_column=None,
+        excl_filter, excl_params = self._exclusion_filters(scope, id_column=None, exchange_column="cold_storage.id",
                                                               membership_column="cluster_ids")
         excl_filter += self._cluster_filter(scope, membership_column="cluster_ids")
         if scope and scope.get("cluster_ids"):

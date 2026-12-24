@@ -85,12 +85,12 @@ def get(db: Session, chat_id: str) -> dict:
 def _reach(db: Session, conv: Conversation) -> int:
     """How many other chats with something in them it can use at this moment."""
     scope = scoping.resolve_retrieval_scope(db, conv)
-    where, params = "", {"me": conv.id, "out": scope.get("exclude_conversation_ids") or []}
+    where, params = "", {"me": conv.version_of or conv.id, "out": scope.get("exclude_conversation_ids") or []}
     if scope.get("conversation_ids") is not None:
         where, params["only"] = "AND c.id = ANY(CAST(:only AS uuid[]))", scope["conversation_ids"]
     elif scope.get("conversation_id"):
         return 0
-    return db.execute(text(f"""SELECT count(*) FROM conversations c WHERE c.kind = 'chat' AND c.id <> :me AND c.memory_scope_type <> 'none'
+    return db.execute(text(f"""SELECT count(DISTINCT coalesce(c.version_of, c.id)) FROM conversations c WHERE c.kind = 'chat' AND coalesce(c.version_of, c.id) <> :me AND c.memory_scope_type <> 'none'
         AND c.id <> ALL(CAST(:out AS uuid[])) {where} AND EXISTS (SELECT 1 FROM episodic_memory e WHERE e.conversation_id = c.id)"""), params).scalar()
 
 
@@ -120,6 +120,7 @@ def choose(db: Session, chat_id: str, *, use: str | None = None, project: str | 
                       excluded_conversation_ids=None if leave_out_chats is None else [i for i in _ids(leave_out_chats, "chat") if i != conv.id],
                       excluded_cluster_ids=None if leave_out_subjects is None else _subjects(db, leave_out_subjects))
     if used_elsewhere is not None:
-        db.query(Conversation).filter_by(id=conv.id).update({"used_elsewhere": used_elsewhere})
+        conv.used_elsewhere = used_elsewhere
+        scoping.branches_alike(db, conv)
         db.commit()
     return get(db, chat_id)

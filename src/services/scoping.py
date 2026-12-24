@@ -11,6 +11,7 @@ from typing import List, Optional
 from sqlalchemy import text as sql_text
 from sqlalchemy.orm import Session
 
+from src.memory import branches
 from src.memory.models import (
     Conversation,
     CuratedLabel,
@@ -62,10 +63,11 @@ def kept_apart(db: Session, conv: Optional[Conversation] = None) -> set[str]:
     """What nobody outside may use: chats their person keeps to themselves, and the chats of projects kept apart.
     *conv* sees itself, and the rest of its own project."""
     mine = {"me": conv.id if conv else None, "project": conv.project_id if conv else None}
+    own = {*branches.with_beginnings(db, [conv.id]), *map(str, branches.versions(db, [conv.id]))} if conv else set()
     return {str(r.id) for r in db.execute(sql_text("""
         SELECT c.id FROM conversations c LEFT JOIN projects p ON p.id = c.project_id
         WHERE c.id IS DISTINCT FROM CAST(:me AS uuid) AND (NOT c.used_elsewhere
-              OR (p.settings->>'kept_apart' = 'true' AND p.id IS DISTINCT FROM CAST(:project AS uuid)))"""), mine)}
+              OR (p.settings->>'kept_apart' = 'true' AND p.id IS DISTINCT FROM CAST(:project AS uuid)))"""), mine)} - own
 
 
 def _uuid_list(values: Optional[List[str]]) -> Optional[List[uuid.UUID]]:
@@ -124,19 +126,28 @@ def set_scope(db: Session, conv_id: str, memory_scope_type: str,
                 raise ValidationError(
                     "an incognito ('none') conversation cannot attach to a project")
             conv.project_id = resolve_project(db, project).id
+    branches_alike(db, conv)
     # G16: privacy is denormalised onto episodic rows for the retrieval-time
     # visibility invariant — keep it in sync when the scope crosses the
     # none-boundary in either direction.
     now_private = memory_scope_type == "none"
     if was_private != now_private:
-        db.query(EpisodicMemory).filter_by(conversation_id=conv.id).update(
-            {"is_private": now_private}
+        db.query(EpisodicMemory).filter(EpisodicMemory.conversation_id.in_(branches.versions(db, [conv.id]))).update(
+            {"is_private": now_private}, synchronize_session=False
         )
     out = {"status": "ok", "conversation_id": str(conv.id),
            "memory_scope_type": conv.memory_scope_type,
            "project_id": str(conv.project_id) if conv.project_id else None}
     db.commit()
     return out
+
+
+def branches_alike(db: Session, conv: Conversation) -> None:
+    """What a person chooses for a chat holds in every version of it. The caller commits."""
+    same = ("memory_scope_type", "cluster_ids", "included_conversation_ids", "excluded_conversation_ids", "excluded_cluster_ids", "used_elsewhere", "project_id", "title")
+    others = [i for i in branches.versions(db, [conv.id]) if i != conv.id]
+    if others:
+        db.query(Conversation).filter(Conversation.id.in_(others)).update({name: getattr(conv, name) for name in same}, synchronize_session=False)
 
 
 def get_scope(db: Session, conv_id: str) -> dict:
@@ -157,7 +168,19 @@ def get_scope(db: Session, conv_id: str) -> dict:
     }
 
 
-def resolve_retrieval_scope(db: Session, conv: Optional[Conversation], look_in: Optional[list] = None) -> dict:
+def resolve_retrieval_scope(db: Session, conv: Optional[Conversation], look_in: Optional[list] = None, only_this_chat: bool = False) -> dict:
+    """What this chat may search (`_chosen_scope`), kept to its own version of every chat (src/memory/branches.py)."""
+    scope = {"conversation_ids": branches.with_beginnings(db, [conv.id])} if only_this_chat and conv is not None else _chosen_scope(db, conv, look_in)
+    named = [*(look_in or []), *((conv.included_conversation_ids or []) if conv is not None and conv.memory_scope_type == "manual" else [])]
+    not_here = branches.unheard(db, conv.id if conv is not None else None, named)
+    if not_here.messages:
+        scope["exclude_message_ids"] = not_here.messages
+    if not_here.facts:
+        scope["still_true_facts"] = not_here.facts
+    return scope
+
+
+def _chosen_scope(db: Session, conv: Optional[Conversation], look_in: Optional[list] = None) -> dict:
     """C6: the ONE place a conversation row becomes a retrieval scope dict.
 
     Both request paths call this — `chat_completions` and `retrieval_svc.
@@ -197,15 +220,18 @@ def resolve_retrieval_scope(db: Session, conv: Optional[Conversation], look_in: 
         return {"exclude_conversation_ids": sorted(apart)} if apart else scope
 
     if look_in:
-        scope["conversation_ids"] = [str(i) for i in dict.fromkeys([conv.id, *look_in])]
+        scope["conversation_ids"] = branches.with_beginnings(db, [conv.id, *look_in])
         if conv.project_id:
             scope["project_id"] = str(conv.project_id)
         return scope
 
+    own = branches.with_beginnings(db, [conv.id])        # this chat and what it begins with
     if conv.memory_scope_type == "none":
         scope["conversation_id"] = str(conv.id)
         scope["isolated"] = True
         scope["incognito"] = True
+        if len(own) > 1:
+            scope["conversation_ids"] = own
         return scope
 
     if conv.project_id:
@@ -215,16 +241,16 @@ def resolve_retrieval_scope(db: Session, conv: Optional[Conversation], look_in: 
         # One that was made private after it was picked is private from then on.
         open_now = {r.id for r in db.query(Conversation.id).filter(
             Conversation.id.in_(conv.included_conversation_ids or []), Conversation.memory_scope_type != "none")}
-        scope["conversation_ids"] = [str(i) for i in dict.fromkeys(
-            [conv.id, *(i for i in conv.included_conversation_ids or [] if i in open_now)])]
+        scope["conversation_ids"] = list(dict.fromkeys([*own, *branches.with_beginnings(
+            db, [i for i in conv.included_conversation_ids or [] if i in open_now])]))
     elif conv.memory_scope_type == "chat" or (conv.memory_scope_type == "project" and not conv.project_id):
-        scope["conversation_ids"] = [str(conv.id)]
+        scope["conversation_ids"] = own
     elif conv.project_id and conv.memory_scope_type != "all":
         proj_convs = db.query(Conversation.id).filter(
             Conversation.project_id == conv.project_id,
             Conversation.memory_scope_type != "none",
         ).all()
-        scope["conversation_ids"] = [str(c.id) for c in proj_convs]
+        scope["conversation_ids"] = list(dict.fromkeys([*(str(c.id) for c in proj_convs), *own]))
 
     if conv.cluster_ids:
         scope["cluster_ids"] = [str(cid) for cid in conv.cluster_ids]
@@ -233,7 +259,7 @@ def resolve_retrieval_scope(db: Session, conv: Optional[Conversation], look_in: 
     # Exclusions apply in every mode (user decision 2026-07-28) — an exclusion
     # you set is an exclusion that holds, with no hidden precondition on how
     # this conversation happens to be scoped.
-    excluded = {str(cid) for cid in conv.excluded_conversation_ids or []}
+    excluded = {str(cid) for cid in branches.versions(db, conv.excluded_conversation_ids or [])}
     if conv.memory_scope_type not in ("manual", "chat"):
         excluded |= kept_apart(db, conv)
     if excluded:

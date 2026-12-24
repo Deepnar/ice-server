@@ -9,6 +9,7 @@ from dataclasses import replace
 
 from sqlalchemy import text
 
+from src.memory.branches import unheard, versions
 from src.memory.models import Feedback
 from src.memory.tokens import count as count_tokens
 
@@ -19,7 +20,7 @@ def left_out(db, conversation_id) -> set:
     """Ids of messages and facts the person does not want in this chat."""
     if db is None or not conversation_id:
         return set()
-    rows = db.query(Feedback.message_id, Feedback.fact_id).filter(Feedback.conversation_id == conversation_id, Feedback.verdict == "not_here").all()
+    rows = db.query(Feedback.message_id, Feedback.fact_id).filter(Feedback.conversation_id.in_(versions(db, [conversation_id])), Feedback.verdict == "not_here").all()
     return {str(m or f) for m, f in rows}
 
 
@@ -34,21 +35,25 @@ def disowned_facts(db, fact_ids) -> set:
           AND EXISTS (SELECT 1 FROM codex_fact_sources s WHERE s.fact_id = f.id)"""), {"ids": [str(i) for i in fact_ids]}).scalars()}
 
 
-def marks(db, message_ids) -> dict:
-    """message id -> the words that go beside it in a prompt."""
+def marks(db, message_ids, conversation_id=None) -> dict:
+    """message id -> the words that go beside it in a prompt of this chat."""
     ids = [i for i in message_ids if i]
     if db is None or not ids:
         return {}
     out = {}
-    for row in db.query(Feedback).filter(Feedback.message_id.in_(ids), Feedback.verdict.in_(UNTRUE)).order_by(Feedback.created_at).all():
+    rows = db.query(Feedback).filter(Feedback.message_id.in_(ids), Feedback.verdict.in_(UNTRUE)).order_by(Feedback.created_at).all()
+    elsewhere = set(unheard(db, conversation_id).marks) if any(r.noticed_by_ice for r in rows) else ()      # understood from another version of a chat
+    for row in rows:
+        if str(row.id) in elsewhere:
+            continue
         said = "is not true any more" if row.verdict == "changed" else "is wrong"
         out[str(row.message_id)] = f"[On {row.created_at:%Y-%m-%d} the person said this {said}" + (f". What is true: {row.note}" if row.note else "") + "]"
     return out
 
 
-def with_marks(db, fragments) -> list:
+def with_marks(db, fragments, conversation_id=None) -> list:
     """The same pieces; one from a marked exchange carries the person's word on it."""
-    said = marks(db, {f.source_batch_id for f in fragments if f.source_type == "episodic"})
+    said = marks(db, {f.source_batch_id for f in fragments if f.source_type == "episodic"}, conversation_id)
     if not said:
         return fragments
     out = []

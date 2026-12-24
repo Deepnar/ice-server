@@ -18,6 +18,7 @@ import structlog
 from sqlalchemy.orm import Session
 
 from src.api.config import settings
+from src.memory.branches import said_in, unheard
 from src.memory.conversation_stats import conversation_pressure
 from src.memory.models import (
     Decision,
@@ -210,7 +211,7 @@ def recent_turns(db: Session, conversation_id: Optional[str] = None,
     filter is the backstop)."""
     q = db.query(EpisodicMemory)
     if conversation_id:
-        q = q.filter_by(conversation_id=uuid.UUID(conversation_id))
+        q = q.filter(said_in(db, conversation_id))
     elif project:
         from src.memory.models import Conversation
         from src.services.projects import resolve_project
@@ -222,6 +223,8 @@ def recent_turns(db: Session, conversation_id: Optional[str] = None,
     else:
         from src.services.scoping import kept_apart
         q = q.filter(EpisodicMemory.is_private.is_(False), EpisodicMemory.conversation_id.not_in(kept_apart(db)))
+    if not conversation_id and (other_versions := unheard(db).messages):
+        q = q.filter(EpisodicMemory.id.not_in(other_versions))
     rows = q.order_by(EpisodicMemory.timestamp.desc()).limit(limit).all()
     return [
         {

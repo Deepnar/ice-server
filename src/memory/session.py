@@ -33,6 +33,13 @@ def resolve_session_id(db, conversation_id, now, gap_minutes: int):
         .order_by(EpisodicMemory.timestamp.desc())
         .first()
     )
+    if last is None:                     # the first message of a version, or of a chat begun from another: still the sitting it branched from
+        from src.memory.branches import line, said_in
+        if len(line(db, conversation_id)) > 1:
+            before = (db.query(EpisodicMemory.session_id).filter(said_in(db, conversation_id))
+                      .order_by(EpisodicMemory.timestamp.desc()).first())
+            if before is not None and before.session_id is not None:
+                return before.session_id, False, None
     gap_seconds = None
     if last is not None and last.timestamp is not None:
         gap_seconds = (now - last.timestamp).total_seconds()

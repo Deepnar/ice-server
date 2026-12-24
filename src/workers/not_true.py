@@ -12,6 +12,7 @@ import structlog
 from src.api.config import settings
 from src.api.db import SessionLocal
 from src.memory import facts as store
+from src.memory.branches import said_in
 from src.memory.models import CodexFact, EpisodicMemory, Feedback, ReviewQueue
 from src.memory.source import source_units
 
@@ -68,7 +69,7 @@ def notice(message_id: str) -> dict:
         turn = db.get(EpisodicMemory, uuid.UUID(message_id))
         if turn is None or turn.is_private:
             return {"status": "gone" if turn is None else "private"}
-        before = (db.query(EpisodicMemory).filter(EpisodicMemory.conversation_id == turn.conversation_id, EpisodicMemory.timestamp < turn.timestamp)
+        before = (db.query(EpisodicMemory).filter(said_in(db, turn.conversation_id), EpisodicMemory.timestamp < turn.timestamp)
                   .order_by(EpisodicMemory.timestamp.desc()).first())
         if before is None or db.query(ReviewQueue.id).filter(ReviewQueue.item_type == "said_not_true", ReviewQueue.item_content["reply"].astext == message_id).first():
             return {"status": "nothing_before" if before is None else "done_before"}

@@ -13,6 +13,7 @@ from typing import Optional
 import structlog
 from sqlalchemy.orm import Session
 
+from src.memory.branches import said_in
 from src.memory.models import Conversation, EpisodicMemory
 from src.memory.source import single_provenance
 from src.services.errors import NotFoundError
@@ -65,16 +66,14 @@ def bookmark_turn(db: Session, turn_id: str) -> dict:
 def list_bookmarks(db: Session, conversation_id: Optional[str] = None) -> list[dict]:
     query = db.query(EpisodicMemory).filter_by(is_bookmarked=True)
     if conversation_id:
-        query = query.filter_by(conversation_id=uuid.UUID(conversation_id))
+        query = query.filter(said_in(db, conversation_id))
     return [_bookmark_out(t) for t in
             query.order_by(EpisodicMemory.timestamp.desc()).all()]
 
 
 def latest_turn(db: Session, conversation_id: str) -> dict:
     """TUI helper: the id of a conversation's most recent turn."""
-    turn = db.query(EpisodicMemory).filter_by(
-        conversation_id=uuid.UUID(conversation_id)
-    ).order_by(EpisodicMemory.timestamp.desc()).first()
+    turn = db.query(EpisodicMemory).filter(said_in(db, conversation_id)).order_by(EpisodicMemory.timestamp.desc()).first()
     if not turn:
         raise NotFoundError("No turns found")
     return {"turn_id": str(turn.id)}

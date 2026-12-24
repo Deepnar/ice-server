@@ -14,6 +14,7 @@ import structlog
 
 from src.api.config import settings
 from src.ingestion import media
+from src.memory.branches import said_in, with_beginnings
 from src.memory.models import Attachment, EpisodicMemory
 from src.memory.source import chat_provenance, exchange_text, source_units
 from src.memory.tokens import picture_tokens
@@ -140,10 +141,10 @@ def earlier(db, conversation_id, memories: list, room: int, private: bool = Fals
     if not settings.pictures_from_before:
         return []
     used = [m["message"] for f in sorted(memories, key=lambda m: m["place"])[:3] for m in f["said_in"][:1]]
-    recent = [r.id for r in db.query(EpisodicMemory.id).filter_by(conversation_id=conversation_id).order_by(EpisodicMemory.timestamp.desc()).limit(4)]
+    recent = [r.id for r in db.query(EpisodicMemory.id).filter(said_in(db, conversation_id)).order_by(EpisodicMemory.timestamp.desc()).limit(4)]
     query = db.query(Attachment).filter(Attachment.kind == "picture", Attachment.message_id.in_([*map(uuid.UUID, used), *recent]))
     if private:
-        query = query.filter(Attachment.conversation_id == conversation_id)
+        query = query.filter(Attachment.conversation_id.in_(with_beginnings(db, [conversation_id])))
     order = {str(i): n for n, i in enumerate([*map(str, recent), *used])}
     out = []
     for row in sorted(query.all(), key=lambda a: (order[str(a.message_id)], a.position)):

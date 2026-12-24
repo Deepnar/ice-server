@@ -20,6 +20,7 @@ from typing import Callable, Optional
 import structlog
 
 from src.api.config import settings
+from src.memory.branches import said_in
 from src.memory.models import EpisodicMemory, ReviewQueue
 from src.memory.source import source_units
 from src.services import bookmarks as bookmarks_svc
@@ -143,7 +144,7 @@ def _deeper(db, conv, args, body, scope):
     """Not answered here: the question goes to the model, with the wide search. An app that runs commands itself sends `send` as a message with `deeper: true`."""
     question = "\n".join(p for p in (args, body) if p)
     if not question:
-        last = db.query(EpisodicMemory).filter_by(conversation_id=conv.id).order_by(EpisodicMemory.timestamp.desc()).first()
+        last = db.query(EpisodicMemory).filter(said_in(db, conv.id)).order_by(EpisodicMemory.timestamp.desc()).first()
         question = "\n".join(u.text for u in source_units(last) if u.role == "user") if last is not None else ""
     if not question.strip():
         raise ValidationError("nothing was asked in this chat yet; write the question after /deeper")
@@ -344,7 +345,9 @@ def _render_manifest(m: dict) -> str:
     lines = [f"- {n} {one if n == 1 else many}" for n, one, many in parts if n]
     kept = c["facts_support_pruned"]
     return ("**Nothing is deleted yet.** This would go:\n" if m["dry_run"] else "**Chat deleted.** Gone:\n") + "\n".join(lines or ["- the chat itself; nothing was remembered from it"]) + (
-        f"\n\n{kept} fact{'s' if kept != 1 else ''} also said in other chats stay{'s' if kept == 1 else ''}." if kept else "") + f"\n\n⚠ {m['logs_caveat']}"
+        f"\n\n{kept} fact{'s' if kept != 1 else ''} also said in other chats stay{'s' if kept == 1 else ''}." if kept else "") + (
+        f"\n\n{m['versions']} versions of this chat go together." if m.get("versions", 1) > 1 else "") + (
+        f"\n\n{begun} chat{'s' if begun != 1 else ''} begun from it lose{'s' if begun == 1 else ''} what came from here." if (begun := m.get("chats_begun_from_it")) else "") + f"\n\n⚠ {m['logs_caveat']}"
 
 
 def _delete_chat(db, conv, args, below, scope):

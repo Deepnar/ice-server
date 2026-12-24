@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from src.ingestion.documents import extract, ingest, parsers
 from src.ingestion.documents import kind as kind_mod
 from src.ingestion.media import CannotRead
+from src.memory.branches import versions
 from src.memory.models import Conversation, Document, DocumentLink
 from src.services import uploads
 from src.services.errors import NotFoundError, ValidationError
@@ -421,6 +422,9 @@ def set_document_enabled(db: Session, document_id: str, conversation_id: str,
     else:
         link.enabled = enabled
         link.updated_at = datetime.now(timezone.utc)
+    for other in versions(db, [conv_uuid]):              # a chat's choice holds in every version of it
+        if other != conv_uuid:
+            db.merge(DocumentLink(document_id=doc.id, conversation_id=other, enabled=enabled, updated_at=datetime.now(timezone.utc)))
     db.flush()
 
     # D4: a SECOND distinct conversation reaching for this document is the
@@ -430,7 +434,7 @@ def set_document_enabled(db: Session, document_id: str, conversation_id: str,
     # chats that never asked for it.
     if enabled and not doc.knowledge_shared:
         reach = db.execute(sql_text(
-            "SELECT count(*) FROM document_links WHERE document_id = :d"),
+            "SELECT count(DISTINCT coalesce(c.version_of, c.id)) FROM document_links l JOIN conversations c ON c.id = l.conversation_id WHERE l.document_id = :d"),
             {"d": doc.id}).scalar()
         if reach and reach >= 2:
             doc.knowledge_shared = True

@@ -36,9 +36,11 @@ from datetime import datetime, timezone
 from typing import List, Optional
 
 import structlog
-from sqlalchemy.orm import Session
+from sqlalchemy import exists, or_
+from sqlalchemy.orm import Session, aliased
 
 from src.api.config import settings
+from src.memory.branches import said_in, versions
 from src.memory.feedback import marks
 from src.memory.conversation_notes import indexed_parts, render_note, select_note_options
 from src.memory.models import (
@@ -153,8 +155,8 @@ def conversation_summary_block(
 
 def bookmarked_turn_texts(db_session, conversation_id, *, artifact_receipts=None):
     """Pinned evidence uses the same verification contract without source cuts."""
-    rows = db_session.query(EpisodicMemory).filter_by(is_bookmarked=True,
-        conversation_id=conversation_id).order_by(EpisodicMemory.timestamp.desc()).limit(5).all()
+    rows = db_session.query(EpisodicMemory).filter(EpisodicMemory.is_bookmarked.is_(True),
+        said_in(db_session, conversation_id)).order_by(EpisodicMemory.timestamp.desc()).limit(5).all()
     result = []
     for row in rows:
         selected = choose_representation(row)[0]
@@ -223,10 +225,13 @@ def _recent_turn_rows(db_session, conversation_id, scope_mode: str,
     query had none of them — so a >2,000-word turn that the vector leg excludes
     *for being too big* walked straight into the window.
     """
+    own_chat = aliased(Conversation)
     q = (db_session.query(EpisodicMemory)
          .join(Conversation, Conversation.id == EpisodicMemory.conversation_id)
-         .filter(EpisodicMemory.conversation_id == conversation_id,
-                 EpisodicMemory.is_private.is_(False),
+         .filter(said_in(db_session, conversation_id),
+                 # a private chat reads its own words; what became private elsewhere is not carried into an open one
+                 or_(EpisodicMemory.is_private.is_(False),
+                     exists().where(own_chat.id == conversation_id, own_chat.memory_scope_type == "none")),
                  EpisodicMemory.is_document.is_(False),
                  EpisodicMemory.promoted_document_id.is_(None),
                  Conversation.kind == "chat")
@@ -290,7 +295,7 @@ def get_recent_turns(
     max_turn_frac = float(getattr(settings, "recent_window_max_turn_frac", 0.35))
     per_turn_cap = max(64, int(max_tokens * max_turn_frac))
 
-    said = marks(db_session, [getattr(t, "id", None) for t in turns])
+    said = marks(db_session, [getattr(t, "id", None) for t in turns], conversation_id)
     pairs, pair_receipts, used = [], [], 0
     for t in turns:                              # newest first
         text, summary, abstract = choose_representation(t)
@@ -438,6 +443,9 @@ def assemble_prompt(
     # this conversation.
     project_id = str((scope or {}).get("project_id") or "") or None
     conv_id_str = str(conversation_id) if conversation_id else None
+    same_chat = {conv_id_str}                    # with the chat's other versions: a note of a chat is a note of all of it
+    if db_session and conv_id_str and any(getattr(s, "conversation_id", None) for s in memory_slots):
+        same_chat |= {str(v) for v in versions(db_session, [conv_id_str])}
 
     def _tier(slot) -> str:
         return getattr(slot, "scope_tier", None) or "global"
@@ -450,13 +458,13 @@ def assemble_prompt(
                    and project_id and str(s.project_id) == project_id]
     slot_lines += [f"[CONVERSATION · {s.slot_name.upper()}]\n{s.content.strip()}"
                    for s in active if _tier(s) == "conversation"
-                   and conv_id_str and str(s.conversation_id) == conv_id_str]
+                   and conv_id_str and str(s.conversation_id) in same_chat]
     if slot_lines:
         append_system("slots", "\n\n=== PERSISTENT CONTEXT ===\n" + "\n\n".join(slot_lines))
         if block_artifacts is not None:
             eligible = ([s for s in active if _tier(s) == "global"]
                 + [s for s in active if _tier(s) == "project" and project_id and str(s.project_id) == project_id]
-                + [s for s in active if _tier(s) == "conversation" and conv_id_str and str(s.conversation_id) == conv_id_str])
+                + [s for s in active if _tier(s) == "conversation" and conv_id_str and str(s.conversation_id) in same_chat])
             block_artifacts["slots"]["items"] = [dict(stored_artifact_ids=(("memory_slots", str(s.id)),)
                 if getattr(s, "id", None) else (), rendered_text_sha256=hashlib.sha256(line.encode()).hexdigest())
                 for s, line in zip(eligible, slot_lines)]

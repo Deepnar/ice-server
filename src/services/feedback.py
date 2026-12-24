@@ -3,6 +3,7 @@ import uuid
 
 from sqlalchemy.orm import Session
 
+from src.memory.branches import versions
 from src.memory.models import CodexFact, ColdStorage, Conversation, EpisodicMemory, Feedback, ReviewQueue
 from src.services.errors import NotFoundError, ValidationError
 
@@ -60,7 +61,7 @@ def not_here(db: Session, chat_id: str, memory_id: str, undo: bool = False) -> d
     if not fact:
         _chat_of(db, memory)
     about = {"fact_id" if fact else "message_id": memory}
-    db.query(Feedback).filter_by(conversation_id=chat, verdict="not_here", **about).delete(synchronize_session=False)
+    db.query(Feedback).filter_by(verdict="not_here", **about).filter(Feedback.conversation_id.in_(versions(db, [chat]))).delete(synchronize_session=False)
     if not undo:
         db.add(Feedback(conversation_id=chat, verdict="not_here", **about))
     db.commit()

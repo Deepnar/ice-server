@@ -105,10 +105,11 @@ class PyTorchClassifier:
         from src.api.db import SessionLocal
         db = SessionLocal()
         try:
+            from src.memory.branches import said_in
             from src.memory.models import EpisodicMemory
             turns = (
                 db.query(EpisodicMemory)
-                .filter_by(conversation_id=conversation_id)
+                .filter(said_in(db, conversation_id))
                 .order_by(EpisodicMemory.timestamp.desc())
                 .limit(n)
                 .all()

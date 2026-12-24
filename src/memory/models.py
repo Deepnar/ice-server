@@ -85,6 +85,10 @@ class Conversation(Base):
     # retrieval resolves to the project's conversations' batch-set ∪ its
     # code-graph allowance. Incognito ('none') conversations refuse attachment.
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id"), nullable=True)
+    # Versions of a chat, and chats begun from another (src/memory/branches.py): it begins with what branch_of holds up to branch_until (none: with nothing).
+    branch_of = Column(UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True, index=True)
+    branch_until = Column(DateTime(timezone=True), nullable=True)
+    version_of = Column(UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True, index=True)   # the first version of the same chat
 
     episodic_turns = relationship("EpisodicMemory", back_populates="conversation")
 
@@ -96,6 +100,8 @@ class ChatKey(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     key = Column(Text, nullable=False, index=True)
     conversation_id = Column(UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    after = Column(Text, nullable=True)                       # the key before this message: two messages after the same one are two versions
+    message_id = Column(UUID(as_uuid=True), nullable=True)    # the exchange it became
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
@@ -896,3 +902,6 @@ def _mirror_unlearned_at(target, value, oldvalue, initiator):
 
 for _table in (EpisodicMemory.__table__, CodexFact.__table__):
     Index(f"ix_{_table.name}_search_words", _table.c.search_words, postgresql_using="gin")
+
+for _table in (EpisodicMemory.__table__, ColdStorage.__table__):         # a chat's exchanges in their order
+    Index(f"ix_{_table.name}_said_in", _table.c.conversation_id, _table.c.timestamp)

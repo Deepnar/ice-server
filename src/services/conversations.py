@@ -27,6 +27,7 @@ import structlog
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from src.memory import branches
 from src.memory import facts as fact_store
 from src.memory.models import (
     BatchSummary,
@@ -112,6 +113,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
     conv = db.query(Conversation).filter_by(id=conv_uuid).first()
     if not conv:
         raise NotFoundError("Conversation not found")
+    convs = branches.versions(db, [conv_uuid])               # a chat goes with every version of it
     runtime = get_runtime()
     if runtime is not None and runtime.generation_in_flight:
         raise ConflictError(
@@ -119,12 +121,10 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
             "after the stream completes")
 
     # ── Phase A: pure reads — the manifest and the exact work lists ──
-    turn_rows = db.query(EpisodicMemory.id, EpisodicMemory.batch_id).filter_by(
-        conversation_id=conv_uuid).all()
+    turn_rows = db.query(EpisodicMemory.id, EpisodicMemory.batch_id).filter(EpisodicMemory.conversation_id.in_(convs)).all()
     turn_ids = [r.id for r in turn_rows]
     batches = {r.batch_id for r in turn_rows}
-    batches.update(r.batch_id for r in db.query(ColdStorage.batch_id).filter_by(
-        conversation_id=conv_uuid).all() if r.batch_id is not None)
+    batches.update(r.batch_id for r in db.query(ColdStorage.batch_id).filter(ColdStorage.conversation_id.in_(convs)).all() if r.batch_id is not None)
 
     # CODEX_V4 D10: sole support expires (journaled), corroborated facts keep
     # going on their other sources; secondary observations are pruned too.
@@ -155,7 +155,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
         ), {"ids": [str(i) for i in turn_ids]}).scalar() or 0
         n_links = db.query(EpisodicClusterLink).filter(
             EpisodicClusterLink.episodic_id.in_(turn_ids)).count()
-    n_cold = db.query(ColdStorage).filter_by(conversation_id=conv_uuid).count()
+    n_cold = db.query(ColdStorage).filter(ColdStorage.conversation_id.in_(convs)).count()
 
     # Clusters: empty = no member links and no legacy cluster_id refs outside
     # this conversation (both FK paths); surviving born-here clusters get
@@ -167,10 +167,9 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
             EpisodicClusterLink.episodic_id.in_(turn_ids)).distinct().all()}
         cand_cluster_ids |= {r.cluster_id for r in db.query(
             EpisodicMemory.cluster_id).filter(
-            EpisodicMemory.conversation_id == conv_uuid,
+            EpisodicMemory.conversation_id.in_(convs),
             EpisodicMemory.cluster_id.isnot(None)).distinct().all()}
-    born_here = {r.id for r in db.query(ContextCluster.id).filter_by(
-        conversation_id=conv_uuid).all()}
+    born_here = {r.id for r in db.query(ContextCluster.id).filter(ContextCluster.conversation_id.in_(convs)).all()}
     cand_cluster_ids |= born_here
     empty_clusters: list = []
     detach_clusters: list = []
@@ -183,7 +182,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
         other_links = link_q.count()
         other_refs = db.query(EpisodicMemory).filter(
             EpisodicMemory.cluster_id == cid,
-            EpisodicMemory.conversation_id != conv_uuid).count()
+            EpisodicMemory.conversation_id.not_in(convs)).count()
         if other_links == 0 and other_refs == 0:
             empty_clusters.append(cid)
         elif cid in born_here:
@@ -206,18 +205,12 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
                                if b not in batches]]
 
     # Summaries / replays / training hygiene / decisions.
-    n_batch_summaries = db.query(BatchSummary).filter_by(
-        conversation_id=conv_uuid).count()
-    n_conv_summaries = db.query(ConversationSummary).filter_by(
-        conversation_id=conv_uuid).count()
-    n_conv_notes = db.query(ConversationNote).filter_by(
-        conversation_id=conv_uuid).count()
-    n_replays = db.query(SessionReplay).filter_by(
-        conversation_id=conv_uuid).count()
-    n_session_summaries = db.query(SessionSummary).filter_by(
-        conversation_id=conv_uuid).count()
-    n_conv_slots = db.query(MemorySlot).filter_by(
-        conversation_id=conv_uuid).count()
+    n_batch_summaries = db.query(BatchSummary).filter(BatchSummary.conversation_id.in_(convs)).count()
+    n_conv_summaries = db.query(ConversationSummary).filter(ConversationSummary.conversation_id.in_(convs)).count()
+    n_conv_notes = db.query(ConversationNote).filter(ConversationNote.conversation_id.in_(convs)).count()
+    n_replays = db.query(SessionReplay).filter(SessionReplay.conversation_id.in_(convs)).count()
+    n_session_summaries = db.query(SessionSummary).filter(SessionSummary.conversation_id.in_(convs)).count()
+    n_conv_slots = db.query(MemorySlot).filter(MemorySlot.conversation_id.in_(convs)).count()
     n_curated = 0
     decisions_to_expire: list = []
     if batches:
@@ -245,13 +238,16 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
                 stale_items.append(item)
         elif item.item_type == "forget_request":
             listed = {t.get("id") for t in content.get("turns", [])}
-            if (content.get("conversation_id") == str(conv_uuid)
+            if (content.get("conversation_id") in {str(c) for c in convs}
                     or (listed & turn_id_strs)):
                 stale_items.append(item)
 
+    begun_from_it = db.query(Conversation).filter(Conversation.branch_of.in_(convs), Conversation.branch_until.isnot(None), Conversation.id.not_in(convs)).count()   # they keep what was said in them, and lose this beginning
     manifest = {
         "conversation_id": str(conv_uuid),
         "dry_run": dry_run,
+        "versions": len(convs),
+        "chats_begun_from_it": begun_from_it,
         "batches": len(batches),
         "deleted": {
             "episodic_turns": len(turn_ids),
@@ -300,11 +296,12 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
             synchronize_session=False)
         # Chunks CASCADE from the parent turn at the DB level (C2 migration).
         db.query(EpisodicMemory).filter(
-            EpisodicMemory.conversation_id == conv_uuid).delete(
+            EpisodicMemory.conversation_id.in_(convs)).delete(
             synchronize_session=False)
-    feedback.forget(db, turn_ids, conv_uuid)
+    for c in convs:
+        feedback.forget(db, turn_ids, c)
     attachments.forget(db, turn_ids)
-    db.query(ColdStorage).filter_by(conversation_id=conv_uuid).delete(
+    db.query(ColdStorage).filter(ColdStorage.conversation_id.in_(convs)).delete(
         synchronize_session=False)
 
     for p in proc_rows:
@@ -313,15 +310,15 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
         if not p.source_batch_ids:
             p.is_active = False
 
-    db.query(BatchSummary).filter_by(conversation_id=conv_uuid).delete(
+    db.query(BatchSummary).filter(BatchSummary.conversation_id.in_(convs)).delete(
         synchronize_session=False)
     # Counted above, deleted explicitly — the DB CASCADE would fire on the
     # row delete anyway, but the manifest must never read a count it can't see.
-    db.query(ConversationSummary).filter_by(conversation_id=conv_uuid).delete(
+    db.query(ConversationSummary).filter(ConversationSummary.conversation_id.in_(convs)).delete(
         synchronize_session=False)
-    db.query(SessionReplay).filter_by(conversation_id=conv_uuid).delete(
+    db.query(SessionReplay).filter(SessionReplay.conversation_id.in_(convs)).delete(
         synchronize_session=False)
-    db.query(SessionSummary).filter_by(conversation_id=conv_uuid).delete(
+    db.query(SessionSummary).filter(SessionSummary.conversation_id.in_(convs)).delete(
         synchronize_session=False)
     if batches:
         db.query(CuratedLabel).filter(
@@ -331,7 +328,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
         d.valid_until = datetime.now(timezone.utc)
     for item in stale_items:
         item.status = "stale"
-    db.query(MemorySlot).filter_by(conversation_id=conv_uuid).delete(
+    db.query(MemorySlot).filter(MemorySlot.conversation_id.in_(convs)).delete(
         synchronize_session=False)
 
     for cid in empty_clusters:
@@ -341,7 +338,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
         db.query(ContextCluster).filter_by(id=cid).update(
             {"conversation_id": None}, synchronize_session=False)
 
-    db.query(Conversation).filter_by(id=conv_uuid).delete(
+    db.query(Conversation).filter(Conversation.id.in_(convs)).delete(
         synchronize_session=False)
     db.commit()
     logger.info("conversation_deleted", conversation_id=str(conv_uuid),
