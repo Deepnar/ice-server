@@ -41,6 +41,7 @@ import random
 import threading
 import time
 from collections import Counter, deque
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
@@ -218,6 +219,7 @@ class MaintenanceRuntime:
     double-running periodic jobs (double exponential decay destroys memory)."""
 
     RETRY_DELAYS = (30.0, 120.0, 480.0)   # exponential backoff, then error
+    QUIET_SECONDS = 1.0                    # no answer for this long: a job's model call that stood aside is made again
     QUEUE_DEPTH_WARN = 20                  # Z1 signal (spec §4)
 
     def __init__(self, jobs: Optional[dict] = None,
@@ -251,6 +253,7 @@ class MaintenanceRuntime:
         self._stopping = False
         self._run_now = False                 # a person pressed "run now": until the queue is empty
         self._generation_inflight = 0
+        self._preparing = 0
         self._last_activity: Optional[datetime] = None
         self._started_at: Optional[datetime] = None
 
@@ -329,6 +332,50 @@ class MaintenanceRuntime:
         just-deleted conversation."""
         return self._generation_inflight > 0
 
+    def message_arrived(self) -> None:
+        self._preparing += 1
+        self._last_activity = datetime.now(timezone.utc)
+
+    def message_prepared(self) -> None:
+        self._preparing = max(0, self._preparing - 1)
+
+    @property
+    def answering(self) -> bool:
+        """Someone waits for an answer: its memories are looked up, or it is being written."""
+        return self._preparing > 0 or self._generation_inflight > 0
+
+    @property
+    def stands_aside(self) -> bool:
+        """Whether a job's model call gives the graphics card to an answer. Not a job that has waited too long: chats that never pause would keep it waiting."""
+        return self.answering and not self._overdue_running
+
+    def let_answers_finish(self) -> None:
+        """For a job's own thread, before each model call: returns once nobody waits for an answer.
+
+        The job keeps what it has done so far. Only when something else waits for rows it holds, maybe the very answer, does it stand down altogether."""
+        answered = looked = float("-inf")
+        while self.stands_aside or time.monotonic() - answered < self.QUIET_SECONDS:
+            now = time.monotonic()
+            if self.stands_aside:
+                answered = now
+            if now - looked > 1:
+                looked = now
+                if self._holds_someone_up():
+                    raise JobYielded("others wait for what this job holds")
+            if self._stopping:
+                raise JobYielded("ICE is stopping")
+            time.sleep(0.1)
+
+    def _holds_someone_up(self) -> bool:
+        if self._db_factory is None:
+            return False
+        db = self._db_factory()
+        try:
+            return bool(db.execute(text("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() "
+                                        "AND wait_event_type = 'Lock' AND cardinality(pg_blocking_pids(pid)) > 0)")).scalar())
+        finally:
+            db.close()
+
     @property
     def others_wait(self) -> bool:
         """For a long job on the graphics card, between two parts: is another one waiting for its turn?"""
@@ -343,7 +390,7 @@ class MaintenanceRuntime:
     def is_idle(self) -> bool:
         """No generation in flight AND the user has been quiet past the
         activity threshold — the gate for overdue dispatch."""
-        return (self._generation_inflight == 0
+        return (not self.answering
                 and self._idle_seconds() > settings.user_active_threshold_seconds)
 
     def should_yield(self) -> bool:
@@ -361,7 +408,7 @@ class MaintenanceRuntime:
         """
         if self._overdue_running:
             return False
-        return (self._generation_inflight > 0
+        return (self.answering
                 or self._idle_seconds() <= settings.job_yield_grace_seconds)
 
     def _allowed(self, name: str) -> bool:
@@ -374,7 +421,7 @@ class MaintenanceRuntime:
         return since is not None and time.monotonic() - since > settings.background_longest_wait_seconds
 
     def _gpu_ready(self, for_event: bool) -> bool:
-        if self._generation_inflight:
+        if self.answering:
             return False
         if self._run_now:
             return not is_gpu_busy()
@@ -705,14 +752,18 @@ class MaintenanceRuntime:
         invoke — with a fresh session when the callable takes one."""
         module_name, func_name = spec.path.split(":")
         fn = getattr(importlib.import_module(module_name), func_name)
-        if spec.needs_db:
-            db = self._db_factory()
-            try:
-                fn(db, **kwargs)
-            finally:
-                db.close()
-        else:
-            fn(**kwargs)
+        mark = _in_job.set(True)
+        try:
+            if spec.needs_db:
+                db = self._db_factory()
+                try:
+                    fn(db, **kwargs)
+                finally:
+                    db.close()
+            else:
+                fn(**kwargs)
+        finally:
+            _in_job.reset(mark)
 
     # ── Session-end burst + consent-gated fine-tune (D6, §2.3) ───────────
 
@@ -902,16 +953,25 @@ class MaintenanceRuntime:
 _active_runtime: Optional[MaintenanceRuntime] = None
 
 
+_in_job: ContextVar[bool] = ContextVar("ice_in_job", default=False)
+
+
 def get_runtime() -> Optional[MaintenanceRuntime]:
     return _active_runtime
 
 
-class JobYielded(Exception):
+def job_runtime() -> Optional[MaintenanceRuntime]:
+    """The runtime, for code running inside one of its jobs. None elsewhere: a model call made FOR a message must not wait for that message."""
+    return _active_runtime if _in_job.get() else None
+
+
+class JobYielded(BaseException):
     """A background job stood down mid-flight because the user came back.
 
     Not an error: `_run_job` requeues the job without consuming a retry
-    attempt and without marking the ledger row failed. It is a distinct type
-    precisely so it cannot be swallowed by a caller's `except Exception`.
+    attempt and without marking the ledger row failed. Like asyncio's own
+    CancelledError it is no `Exception`, so that no `except Exception` on the
+    way can take it for a failed model call and store a default instead.
     """
 
 

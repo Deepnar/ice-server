@@ -171,9 +171,6 @@ def review_sources(pattern, sources, *, sender=None):
                         model=record['model'], **record['usage'])
             return record
         except Exception as exc:
-            from src.workers.runtime import JobYielded
-            if isinstance(exc, JobYielded):
-                raise
             if isinstance(exc, (httpx.TransportError, httpx.HTTPStatusError)):
                 record['transport_error'] = dict(error_type=type(exc).__name__,
                     status_code=exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None)

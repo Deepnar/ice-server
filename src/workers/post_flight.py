@@ -195,10 +195,6 @@ def generate_summary(prompt: str, response: str, key_terms: dict,
         coverage = summary_coverage(summary, key_terms)
         return SummaryResult(summary, coverage, abstract, proof)
     except Exception as exc:
-        from src.workers.runtime import JobYielded
-
-        if isinstance(exc, JobYielded):
-            raise
         logger.warning("background_summarization_failed", error=str(exc))
         return "", 0.0, None
 
@@ -363,8 +359,6 @@ def evaluate_turn(batch_id: str, prompt: str, response: str,
             # Independent stages have their own sessions/completion keys. Let
             # both make progress, then propagate failure for the runtime retry.
             # Never turn a partial chain into a successful completion.
-            from src.workers.runtime import JobYielded
-
             failures = []
             # CODEX_V4 D3: the claim pass writes the codex (extract_facts warns
             # and writes nothing if summary_assertion_method is not v4).
@@ -374,8 +368,6 @@ def evaluate_turn(batch_id: str, prompt: str, response: str,
             for stage_name, extractor in stages:
                 try:
                     extractor(batch_id=batch_id, model_used=model_used)
-                except JobYielded:
-                    raise
                 except Exception as exc:
                     log.warning("post_flight_stage_failed", stage=stage_name,
                                 error_type=type(exc).__name__)
@@ -397,11 +389,8 @@ def evaluate_turn(batch_id: str, prompt: str, response: str,
                 raise failures[0]
 
     except Exception as exc:
-        from src.workers.runtime import JobYielded
-
         db.rollback()
-        if not isinstance(exc, JobYielded):
-            log.error("worker_transaction_execution_failure", error=str(exc))
+        log.error("worker_transaction_execution_failure", error=str(exc))
         raise
     finally:
         db.close()

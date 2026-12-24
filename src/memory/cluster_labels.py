@@ -184,9 +184,6 @@ def generate_label(turns, recurring, *, kind, llm=None):
         status = 'invalid'
         logger.warning('cluster_label_withheld', kind=kind, reason='invalid_schema')
     except Exception as exc:
-        from src.workers.runtime import JobYielded
-        if isinstance(exc, JobYielded):
-            raise
         logger.warning('cluster_label_withheld', kind=kind, reason='provider_error',
                        error_type=type(exc).__name__)
     if receipt is not None:

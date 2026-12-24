@@ -296,9 +296,6 @@ def batch_summarize():
                     # hides an outage). rollback() first: the batch may have
                     # already added and flushed its summary row.
                     db.rollback()
-                    from src.workers.runtime import JobYielded
-                    if isinstance(exc, JobYielded):
-                        raise
                     logger.warning(
                         "batch_summary_batch_failed", conv_id=conv_id,
                         turns=len(batch), tokens=batch_tokens, budget=budget,
@@ -308,9 +305,6 @@ def batch_summarize():
 
     except Exception as exc:
         db.rollback()
-        from src.workers.runtime import JobYielded
-        if isinstance(exc, JobYielded):
-            raise
         logger.error("batch_summarization_failed", error=type(exc).__name__)
         raise
     finally:

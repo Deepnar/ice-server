@@ -161,7 +161,6 @@ def generate_claims(call, windows, *, floor, abstract=False):
     existing fallback runs. Returns ``(parsed, failures)``.
     """
     from src.memory import tokens
-    from src.workers.runtime import JobYielded
     pieces = piece_windows(windows)
     want_abstract = abstract and len(pieces) == 1
     merged = {"summary": [], "dropped": []}
@@ -185,16 +184,12 @@ def generate_claims(call, windows, *, floor, abstract=False):
                         raise ValueError("unstructured_generation")
                     parsed = parse_assertions(generated, piece, abstract=want_abstract)
                     break
-                except JobYielded:
-                    raise
                 except Exception as exc:                            # noqa: BLE001
                     if attempt == 2:
                         raise
                     logger.warning("summary_piece_retry", piece=index, pieces=len(pieces),
                                    error=f"{type(exc).__name__}: {str(exc)[:120]}", max_tokens=cap)
                     generated = None
-        except JobYielded:
-            raise
         except Exception as exc:                                    # noqa: BLE001
             # Keep the failed text for the caller's diagnostic record.
             exc.generated_candidate = generated if isinstance(generated, str) else None
@@ -656,9 +651,6 @@ def check_claims(records, *, checker=None):
         if len(exact) != len(picked):
             raise ValueError(f"{len(exact)} answers for {len(picked)} claims")
     except Exception as exc:                                  # noqa: BLE001
-        from src.workers.runtime import JobYielded
-        if isinstance(exc, JobYielded):
-            raise
         logger.warning("summary_claim_check_failed", claims=len(picked), error_type=type(exc).__name__,
                        reason="kept the NLI verdicts")
         return records
@@ -693,9 +685,6 @@ def verify_assertions(source, candidate, assertions, windows, *, verifier=None, 
                 raise ValueError("incomplete NLI result batch")
             scored = dict(zip(eligible, values))
         except Exception as exc:
-            from src.workers.runtime import JobYielded
-            if isinstance(exc, JobYielded):
-                raise
             scoring_error = exc
     records = []
     for i, (assertion, premise) in enumerate(zip(assertions, premises)):

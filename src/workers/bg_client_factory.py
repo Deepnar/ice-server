@@ -18,6 +18,7 @@ from openai import OpenAI
 
 from src.api.config import settings
 from src.workers import bg_native_transport
+from src.workers.runtime import job_runtime
 
 logger = structlog.get_logger("ice.workers.bg_client")
 
@@ -73,6 +74,16 @@ class _OwnedCompletions:
         model = kwargs.get("model")
         if not isinstance(model, str) or not model.strip():
             return self._inner.create(*args, **kwargs)
+        while True:
+            runtime = job_runtime()
+            if runtime is not None:              # outside the model's lock: the answer may need this model itself, for a picture
+                runtime.let_answers_finish()
+            try:
+                return self._call(model, args, kwargs)
+            except bg_native_transport.StoodAside:
+                logger.info("background_model_call_stood_aside", model=model)
+
+    def _call(self, model, args, kwargs):
         with local_model_call(model):
             started = time.monotonic()
             try:
@@ -86,6 +97,8 @@ class _OwnedCompletions:
                     bg_native_transport.check_prompt_count(
                         model, estimated, getattr(getattr(result, "usage", None), "prompt_tokens", None),
                         transport="openai")
+            except bg_native_transport.StoodAside:
+                raise
             except Exception as exc:
                 logger.warning("background_model_call_failed", model=model,
                                wall_seconds=round(time.monotonic() - started, 3),

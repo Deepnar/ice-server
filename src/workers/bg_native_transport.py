@@ -19,6 +19,7 @@ reads the same messages; only the door, the context size and the residency
 instruction differ. Dedicated mode (vLLM/SGLang) never comes here.
 """
 
+import asyncio
 import math
 import time
 
@@ -122,6 +123,30 @@ def _format(response_format):
     return None
 
 
+class StoodAside(Exception):
+    """The call was given up because someone waits for an answer. Nothing of it is kept; it is made again."""
+
+
+def _send(url, body, timeout):
+    from src.workers.runtime import job_runtime
+    runtime = job_runtime()
+    if runtime is None:
+        return httpx.post(url, json=body, timeout=timeout)
+    return asyncio.run(_send_unless_needed(runtime, url, body, timeout))
+
+
+async def _send_unless_needed(runtime, url, body, timeout):
+    """Closing the connection is what makes Ollama stop writing, or let go of a model it is still loading."""
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        call = asyncio.ensure_future(client.post(url, json=body))
+        while not (await asyncio.wait({call}, timeout=0.1))[0]:
+            if runtime.stands_aside:
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+                raise StoodAside
+        return call.result()
+
+
 def chat_completion(**kwargs):
     """One background completion over /api/chat, returned as a ChatCompletion."""
     from src.workers.bg_client_factory import native_call_timings
@@ -161,8 +186,7 @@ def chat_completion(**kwargs):
         body["format"] = fmt
     timeout = (float(kwargs.get("timeout") or settings.bg_timeout_base_seconds)
                + estimated / 1000.0 * settings.bg_timeout_seconds_per_1k_input)
-    response = httpx.post(settings.ollama_base_url.rstrip("/") + "/api/chat",
-                          json=body, timeout=timeout)
+    response = _send(settings.ollama_base_url.rstrip("/") + "/api/chat", body, timeout)
     if response.status_code >= 400:
         try:
             message = str(response.json().get("error"))

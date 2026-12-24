@@ -22,7 +22,6 @@ from src.workers.bg_client_factory import (
     json_schema,
 )
 from src.workers.llm_json import parse_object
-from src.workers.runtime import JobYielded
 
 logger = structlog.get_logger("ice.workers.reflection")
 bg_client = get_bg_client()
@@ -101,8 +100,6 @@ def run_reflection():
             # habits: this periodic pass has no numbered, writer-attributed citations.
             try:
                 _refresh_conversation_slots(db, conv_id, recent)
-            except JobYielded:
-                raise
             except Exception as exc:                               # noqa: BLE001
                 # One conversation's failed slot call must not abort the pass
                 # for every other conversation (TRAPS 144); said every time.
@@ -260,8 +257,6 @@ def _open_still_pending(windows, texts):
         if not isinstance(answers, list) or len(answers) != len(texts):
             raise ValueError("open_check_shape")
         return [bool(a.get("pending")) and not bool(a.get("closed_later")) for a in answers]
-    except JobYielded:
-        raise
     except Exception as exc:                                       # noqa: BLE001
         logger.warning("reflection_open_check_failed", error=f"{type(exc).__name__}: {exc}"[:200],
                        fallback="no_open_items", items=len(texts))

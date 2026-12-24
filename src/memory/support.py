@@ -115,10 +115,6 @@ def verify_support(source, claim, *, scorer=None):
                   'contradicted' if scores['contradiction'] >= settings.source_support_threshold else 'unknown')
         reason = 'model_score'
     except Exception as exc:
-        # A cooperative runtime yield is not a failed model verdict.
-        from src.workers.runtime import JobYielded
-        if isinstance(exc, JobYielded):
-            raise
         scores, status, reason = {}, 'unknown', type(exc).__name__
         logger.warning('source_support_unknown', reason=reason,
                        source_chars=len(source), claim_chars=len(claim))

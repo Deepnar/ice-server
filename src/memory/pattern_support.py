@@ -37,9 +37,6 @@ def equivalence_receipts(proposed, existing, *, scorer=None):
                                    reason=record['reason'], candidate=index)
                     continue
             except Exception as exc:
-                from src.workers.runtime import JobYielded
-                if isinstance(exc, JobYielded):
-                    raise
                 record['reason'] = type(exc).__name__
                 logger.warning('procedural_equivalence_unknown',
                                reason=record['reason'], candidate=index)
@@ -51,9 +48,6 @@ def equivalence_receipts(proposed, existing, *, scorer=None):
         if len(scores) != len(pairs):
             raise ValueError('incomplete equivalence scores')
     except Exception as exc:
-        from src.workers.runtime import JobYielded
-        if isinstance(exc, JobYielded):
-            raise
         logger.warning(
             'procedural_equivalence_unknown', reason=type(exc).__name__, candidates=len(positions))
         for index in positions:
