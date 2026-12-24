@@ -2,6 +2,7 @@
 
 import json
 import math
+import time
 from dataclasses import dataclass, field
 from typing import AsyncIterator
 
@@ -34,7 +35,8 @@ class UpstreamGenerationError(Exception):
 
 def build_generation_request(model: str, messages: list, prompt_tokens: int,
                              serving_window: int | None, base_url: str,
-                             local_ollama: bool, headers: dict | None = None, whole_address: bool = False) -> GenerationRequest:
+                             local_ollama: bool, headers: dict | None = None, whole_address: bool = False, think: bool | None = None) -> GenerationRequest:
+    """*think* False: a model that thinks before it answers does not. Only Ollama has one way to say that for every model."""
     body = {"model": model, "messages": messages, "stream": True}
     base = base_url.rstrip("/")
     if not local_ollama:
@@ -65,7 +67,28 @@ def build_generation_request(model: str, messages: list, prompt_tokens: int,
         logger.warning("ollama_num_ctx_disabled", model=model,
                        reason="native request has no explicit context window")
     body["messages"] = native_messages(messages)
+    if think is False or not settings.answer_thinking:
+        body["think"] = False
     return GenerationRequest(f"{base}/api/chat", body, True, headers or {})
+
+
+async def load_ahead(model: str, ceiling: int | None) -> None:
+    """Has Ollama load the model that will answer while the memories are still looked up: seconds, when another model had its place.
+
+    The size is the smallest ICE asks for, which most answers get. For a larger one Ollama loads again, as it would have."""
+    base = settings.ollama_base_url.rstrip("/")
+    named = model if ":" in model.rsplit("/", 1)[-1] else model + ":latest"
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(settings.foreground_read_timeout_seconds, connect=2.0)) as client:
+            loaded = (await client.get(f"{base}/api/ps")).json().get("models") or []
+            if any(named in (m.get("name"), m.get("model")) for m in loaded):
+                return
+            started = time.monotonic()
+            done = await client.post(f"{base}/api/generate", json={
+                "model": model, "options": {"num_ctx": fit_num_ctx(0, min(filter(None, (ceiling, settings.ollama_num_ctx_max))))}})
+            logger.info("answering_model_loaded_ahead", model=model, status=done.status_code, seconds=round(time.monotonic() - started, 1))
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("load_ahead_failed", model=model, error_type=type(exc).__name__)      # the answer's own request says what is wrong
 
 
 async def _check_status(response: httpx.Response) -> None:
@@ -141,6 +164,8 @@ async def stream_generation_response(response: httpx.Response,
             raise UpstreamGenerationError("invalid_native_frame")
         if message.get("tool_calls"):
             raise UpstreamGenerationError("native_tool_calls_unsupported")
+        if message.get("thinking"):              # apart from the answer, under the name most apps read
+            yield _sse({"choices": [{"index": 0, "delta": {"reasoning_content": message["thinking"]}, "finish_reason": None}]})
         content = message.get("content")
         if content is None:  # thinking-only chunks can omit answer content
             content = ""

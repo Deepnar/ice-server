@@ -32,6 +32,7 @@ from src.api.db import SessionLocal, get_db
 from src.api.foreground_transport import (
     UpstreamGenerationError,
     build_generation_request,
+    load_ahead,
     stream_generation_response,
 )
 from src.api.memory_decision import (
@@ -367,7 +368,8 @@ async def store_exchange(correlation_id: str, user_message: str, full_assistant_
     idempotency_key = exchange_key(correlation_id, user_message)
 
     write_db = SessionLocal()
-    try:
+
+    def keep():
         # C6: session identity — same sitting while the silence stays within
         # session_gap_minutes; a longer gap opens a new session.
         now = datetime.now(timezone.utc)
@@ -402,6 +404,10 @@ async def store_exchange(correlation_id: str, user_message: str, full_assistant_
         attachments.keep(write_db, turn, files)
         write_db.commit()
         log.info("turn_stored", episodic_id=str(turn.id), session_id=str(session_id))
+        return str(turn.id), str(turn.batch_id), session_started, gap_seconds
+
+    try:
+        message_id, batch_id, session_started, gap_seconds = await asyncio.to_thread(keep)
 
         # C7: in-process dispatch (the celery .delay + jsonl-buffer fallback
         # and the redis publish died with the broker — an in-process enqueue's
@@ -413,13 +419,13 @@ async def store_exchange(correlation_id: str, user_message: str, full_assistant_
         if core is not None and core.runtime is not None:
             core.runtime.enqueue(
                 "post_flight",
-                batch_id=str(turn.batch_id),
+                batch_id=batch_id,
                 prompt=user_message,
                 response=full_assistant_text,
                 conversation_id=str(conversation_id),
                 model_used=model_used,
             )
-            core.runtime.enqueue("said_not_true", message_id=str(turn.id))
+            core.runtime.enqueue("said_not_true", message_id=message_id)
             if session_started:
                 # The "new sitting" work-unit: cluster freshening + an
                 # immediate overdue pass (decay catch-up rides the ledger).
@@ -432,16 +438,20 @@ async def store_exchange(correlation_id: str, user_message: str, full_assistant_
             # Only reachable when store_turn_async is driven outside the app
             # lifespan (standalone tests) — surface it, never swallow it.
             log.error("maintenance_core_not_started_post_flight_skipped",
-                      batch_id=str(turn.batch_id))
-        return str(turn.id)
+                      batch_id=batch_id)
+        return message_id
 
     except Exception as exc:
-        write_db.rollback()
+        await asyncio.to_thread(write_db.rollback)
         # SQL/provider exception text can include raw prompt parameters.
         log.error("failed_to_store_turn", error_type=type(exc).__name__)
         return None
     finally:
         write_db.close()
+
+
+_writing = 0                                       # answers now being written by this computer's own Ollama
+_loading: set = set()
 
 
 def sse_event(event_type: str, data: dict) -> str:
@@ -460,7 +470,18 @@ async def chat_completions(
 
 async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     """One message: what ICE remembers for it, then the answer. *only_memory*: the memory alone, found in exactly the same way, for an
-    app whose own agent answers (`POST /memory/recall`)."""
+    app whose own agent answers (`POST /memory/recall`). From its arrival on, background work leaves the graphics card to it."""
+    runtime = core.runtime if core is not None else None
+    if runtime is None:
+        return await _chat_turn(request, background_tasks, db, only_memory)
+    runtime.message_arrived()
+    try:
+        return await _chat_turn(request, background_tasks, db, only_memory)
+    finally:
+        runtime.message_prepared()
+
+
+async def _chat_turn(request, background_tasks, db, only_memory):
     body = await request.json()
     asked = client_chat.read(body.get("messages"))
     messages, user_message = asked.messages, asked.message
@@ -470,11 +491,6 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
 
     correlation_id = str(uuid.uuid4())
     log = logger.bind(correlation_id=correlation_id)
-
-    # C7 D7: in-process activity signal — the runtime's idle gating for
-    # background work keys off this (replaces the redis last-chat flag).
-    if core is not None and core.runtime is not None:
-        core.runtime.note_user_activity()
 
     if not user_message:
         log.warning("No user message found in request")
@@ -493,13 +509,13 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     look_in = body.get("look_in") or []            # chats the person named for this message
     if look_in:
         with service_errors():
-            look_in = chat_memory.readable_chats(db, look_in if isinstance(look_in, list) else [look_in])
+            look_in = await asyncio.to_thread(chat_memory.readable_chats, db, look_in if isinstance(look_in, list) else [look_in])
 
     # G26: conversation + scope must resolve BEFORE classification —
     # classify() reads conversation_id for its CL7 context prefix.
     becomes = exchange_id(exchange_key(correlation_id, user_message))
     with service_errors():
-        conversation_id = (await asyncio.to_thread(client_chat.resolve, db, request.headers, asked, None if only_memory else becomes, body.get("instead_of"))).id
+        conversation_id = await asyncio.to_thread(lambda: client_chat.resolve(db, request.headers, asked, None if only_memory else becomes, body.get("instead_of")).id)
     stop_asked = None if only_memory else stopping.answering(conversation_id)
 
     # ── Scope from conversation metadata ──
@@ -508,15 +524,15 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     # drifted apart. Modes, precedence and the exclusion sets are documented
     # there; "auto" resolves to an empty dict → retrieval searches globally,
     # private turns excluded by the legs' is_private = FALSE invariant.
-    conv_row = db.query(Conversation).filter_by(id=conversation_id).first()
-    scope = resolve_retrieval_scope(db, conv_row, look_in)
+    conv_row = await asyncio.to_thread(db.query(Conversation).filter_by(id=conversation_id).first)
+    scope = await asyncio.to_thread(resolve_retrieval_scope, db, conv_row, look_in)
     is_private_conversation = bool(conv_row and conv_row.memory_scope_type == "none")
     if (model_name == "ice-proxy" or "model" not in body) and settings.answer_model:
         model_name = settings.answer_model
     other = await asyncio.to_thread(providers.find, db, model_name)      # a model on another server, or None
     this_chat_only = is_private_conversation or (other is not None and not other.memories)
     if this_chat_only and not is_private_conversation and not look_in:
-        scope = resolve_retrieval_scope(db, conv_row, only_this_chat=True)
+        scope = await asyncio.to_thread(resolve_retrieval_scope, db, conv_row, only_this_chat=True)
 
     # C11: deterministic slash commands — parsed AFTER conversation/scope
     # resolution (they need the conv row) and BEFORE classification (a
@@ -532,7 +548,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         )
         if cmd_result is not None and cmd_result["outcome"] == "send":       # /deeper: a question after all, to be looked for further
             user_message, body["deeper"] = cmd_result["send"], True
-            client_chat.becomes(db, conversation_id, asked, exchange_id(exchange_key(correlation_id, user_message)))
+            await asyncio.to_thread(client_chat.becomes, db, conversation_id, asked, exchange_id(exchange_key(correlation_id, user_message)))
         elif cmd_result is not None:
             told = sse_event("command", {k: cmd_result[k] for k in ("command", "outcome", "ask", "opens")})
             return await respond([told, *command_sse_stream(cmd_result["text"])], "ice-commands", streamed, conversation_id, with_events)
@@ -566,10 +582,10 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     # the shift-overlap check come from the latest episodic row (written
     # post-stream, so a rapid-fire message may compare against the turn
     # before — same fallback as a fresh dict entry had).
-    prev_tags = db.query(
+    prev_tags = await asyncio.to_thread(lambda: db.query(
         EpisodicMemory.topic_tags, EpisodicMemory.intent_tags,
         EpisodicMemory.timestamp,
-    ).filter(said_in(db, conversation_id)).order_by(EpisodicMemory.timestamp.desc()).first()
+    ).filter(said_in(db, conversation_id)).order_by(EpisodicMemory.timestamp.desc()).first())
 
     topic_overlap = set(result.topic_tags) & set(prev_tags.topic_tags or [] if prev_tags else [])
     intent_overlap = set(result.intent_tags) & set(prev_tags.intent_tags or [] if prev_tags else [])
@@ -619,7 +635,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
             model_name = get_fallback_model()
         generation_base_url = settings.ollama_base_url
         local_ollama = True
-    db.commit()  # persist the stickiness state (shift counter + sticky model)
+    await asyncio.to_thread(db.commit)  # persist the stickiness state (shift counter + sticky model)
 
     # Files: a picture goes to the model itself when it can see; everything else, and that picture for one that cannot, goes to it in words.
     pictures = [f for f in files if f.kind == "picture"]
@@ -640,10 +656,14 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
     registry_window = other.window if other else get_model_context_window(model_name)
     effective_window = registry_window
     if settings.context_use_serving_window and other is None:
-        effective_window = serving_window(model_name, registry_window)
+        effective_window = await asyncio.to_thread(serving_window, model_name, registry_window)
     total_budget = derive_total_budget(effective_window, settings)
     if other is None:
-        log_window_truth(log, model_name, registry_window, total_budget)
+        await asyncio.to_thread(log_window_truth, log, model_name, registry_window, total_budget)
+        if local_ollama and not only_memory:
+            loading = asyncio.create_task(load_ahead(model_name, effective_window))
+            _loading.add(loading)                  # asyncio itself keeps no hold of a task
+            loading.add_done_callback(_loading.discard)
 
     # C16: the user's own message is part of the arithmetic now. It never was:
     # on the turn where someone pastes 10,000 words, ICE added its full memory
@@ -797,7 +817,10 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
             record_graph_access(session, pieces, stage="prompt_prepared")
             return found.prepared.messages, used_memories(session, pieces, " ".join([user_message, *words])), about_the_search(found, pieces)
 
+    think = body.get("think", False if body.get("reasoning_effort") == "none" else None)
+
     async def generate():
+        global _writing
         nonlocal model_to_use, to_send, shown, told, messages, can_see
 
         async def forward(model: str, base_url: str, native: bool,
@@ -805,7 +828,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
             sent = other if other is not None and model == other.name else None
             request_spec = build_generation_request(
                 sent.model if sent else model, attachments.with_pictures(to_send, shown), count_tokens_messages(to_send) + sum(p.tokens for p in shown), window, base_url, native,
-                providers.headers(sent.key) if sent else None, sent is not None)
+                providers.headers(sent.key) if sent else None, sent is not None, think)
             generation_state["prompt_tokens"] = count_tokens_messages(to_send)
             timeout = httpx.Timeout(settings.foreground_read_timeout_seconds,
                                     connect=10.0)
@@ -850,12 +873,16 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
         # SSE: generating
         yield sse_event("generating", {"model": model_to_use, "where": answers_where, "server": other.server if other else None})
 
+        if local_ollama and _writing:              # Ollama writes one answer at a time unless it was told to write more
+            yield sse_event("waiting", {"answers": _writing})
+
         # The outer try/finally guarantees
         # generation_finished fires even on a client disconnect mid-stream.
         # No yield may separate setting this flag from the protected try:
         # a disconnect during the initial status events has no generation.
         if core is not None and core.runtime is not None:
             core.runtime.generation_started()
+        _writing += local_ollama
         try:
             try:
                 primary_segment: list[str] = []
@@ -956,6 +983,7 @@ async def chat_turn(request, background_tasks, db, only_memory: bool = False):
             generation_state["stopped"] = not generation_state["complete"]
             raise
         finally:
+            _writing -= local_ollama
             stopping.finished(conversation_id, stop_asked)
             if core is not None and core.runtime is not None:
                 core.runtime.generation_finished()
@@ -1025,16 +1053,20 @@ async def keep_exchange(done: Finished, db: Session = Depends(get_db)):
     if core is not None and core.runtime is not None:
         core.runtime.note_user_activity()
     asked = client_chat.read([{"role": "user", "content": done.message}])
-    conv = await asyncio.to_thread(client_chat.resolve, db, {"X-ICE-Conversation-ID": done.conversation_id}, asked)
-    own_id = f"{conv.id}:{done.id}"
-    kept = db.query(EpisodicMemory.id).filter_by(idempotency_key=exchange_key(own_id, asked.message)).first()
+
+    def chat():
+        found = client_chat.resolve(db, {"X-ICE-Conversation-ID": done.conversation_id}, asked)
+        return found.id, found.memory_scope_type == "none"
+    chat_id, private = await asyncio.to_thread(chat)
+    own_id = f"{chat_id}:{done.id}"
+    kept = await asyncio.to_thread(db.query(EpisodicMemory.id).filter_by(idempotency_key=exchange_key(own_id, asked.message)).first)
     if kept:
         return {"id": str(kept.id), "already_kept": True}
     with service_errors():
         files = [f for f in await asyncio.to_thread(attachments.opened, done.files) if f.kind != "document"]
-    result = await asyncio.to_thread(classifier.classify, asked.message, conversation_id=str(conv.id))
-    stored = await store_exchange(own_id, asked.message, done.answer.strip(), conv.id, result.topic_tags, result.intent_tags, result.context_reliance,
-                                  done.model, conv.memory_scope_type == "none", done.memories, files)
+    result = await asyncio.to_thread(classifier.classify, asked.message, conversation_id=str(chat_id))
+    stored = await store_exchange(own_id, asked.message, done.answer.strip(), chat_id, result.topic_tags, result.intent_tags, result.context_reliance,
+                                  done.model, private, done.memories, files)
     if stored is None:
         return JSONResponse({"error": "The exchange could not be kept; send it again."}, status_code=503)
     client_chat.ended(asked.message, done.answer)

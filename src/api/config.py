@@ -955,6 +955,7 @@ class Settings(BaseSettings):
     # Holds the largest memory budget (context_budget_max) with its question and answer: 32,768 did not. As in the paper's local runs.
     ollama_num_ctx_max: int = 49_152
     foreground_read_timeout_seconds: float = 120.0
+    answer_thinking: bool = True                 # False: models in Ollama that think before they answer do not
 
     # ── B2: principled memory-retrieval decision (log-odds combination) ──
     # These REPLACE the scattered hard LTM overrides. Every weight lives here

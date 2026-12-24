@@ -110,7 +110,7 @@ async function send(text, files = [], instead) {
   talk.querySelector(".note")?.remove();
   if (instead) { while (instead.at.nextSibling) instead.at.nextSibling.remove(); instead.at.remove(); }
   withFiles(say("me", text), files); const answer = say("ice", "…"); down();
-  let words = "", got = {}, event = "", rest = "";
+  let words = "", thought = "", got = {}, event = "", rest = "";
   stop = new AbortController(); $("go").textContent = "Stop";
   try {
     const r = await fetch("/v1/chat/completions", { method: "POST", signal: stop.signal, headers: { "Content-Type": "application/json", "X-ICE-Conversation-ID": chat, "X-ICE-Events": "1" }, body: JSON.stringify({ model: "ice-proxy", stream: true, instead_of: instead?.of, messages: [{ role: "user", content: files.length ? [{ type: "text", text }, ...files.map(asPart)] : text }] }) });
@@ -125,13 +125,19 @@ async function send(text, files = [], instead) {
         const data = JSON.parse(line.slice(6));
         if (event === "memories") { got = data; chat = data.conversation_id; }
         else if (event === "looking_again") answer.textContent = "Not in what I remembered at first. Looking again for " + data.for.join(", ") + " …";
+        else if (event === "waiting") answer.textContent = "Another answer is being written. This one may have to wait for it …";
         else if (event === "reading_files") answer.textContent = "This model cannot see. ICE is putting " + data.names.join(", ") + " into words …";
         else if (event === "degraded" && !words) answer.textContent = "ICE got no answer from the model (" + data.reason + ").";
-        else if (!event) { words += data.choices?.[0]?.delta?.content ?? ""; if (words) show(answer, words); down(); }
+        else if (!event) {
+          const d = data.choices?.[0]?.delta ?? {}; words += d.content ?? ""; thought += d.reasoning_content ?? d.reasoning ?? "";
+          if (words) show(answer, words); else if (thought) answer.textContent = "Thinking … " + thought.slice(-240);
+          down();
+        }
       }
     }
+    if (thought) { const box = talk.appendChild(el("details")); box.append(el("summary", "", "What it thought first"), el("p", "", thought.trim())); }
     if (got.message_id) used(got.memories, got.message_id, got.search);
-  } catch (e) { answer.textContent = e.name === "AbortError" ? words + "\n(stopped)" : "Something went wrong: " + e.message; if (instead && e.name !== "AbortError") answer.append(" ", act("Back to the chat as it was", () => open(from))); }
+  } catch (e) { answer.textContent = e.name === "AbortError" ? (words + "\n(stopped)").trim() : "Something went wrong: " + e.message; if (instead && e.name !== "AbortError") answer.append(" ", act("Back to the chat as it was", () => open(from))); }
   finally { stop = null; $("go").textContent = "Send"; down(); setTimeout(list, 800); if (got.message_id) kept(chat, got.message_id); }
 }
 // once the exchange is kept, it can be edited too
