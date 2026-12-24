@@ -20,6 +20,8 @@ def ice(empty_replay_database, monkeypatch):
     from src.api.main import app
     said = []
 
+    model.middleware_stack = None                    # another test file may have started this stand-in already
+
     @model.middleware("http")
     async def listen(request, call_next):
         said.append(json.loads(await request.body()))

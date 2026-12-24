@@ -16,7 +16,6 @@ from src.api.config import settings
 from src.memory.models import Conversation
 from src.services import providers
 from src.services.errors import ValidationError
-from tests.smoke import test_stopping
 from tests.smoke.test_stopping import ice, serve, stored  # noqa: F401
 
 KEY = "sk-test-0123456789abcdef-WXYZ"
@@ -40,6 +39,10 @@ async def models(request: Request):
 async def answer(request: Request):
     got["body"], got["auth"] = await request.json(), request.headers.get("authorization")
     status = got.get("status", 200)
+    pictured = isinstance(got["body"]["messages"][-1]["content"], list)
+    got.setdefault("pictured", []).append(pictured)
+    if pictured and got.get("no_pictures"):
+        return JSONResponse({"error": {"message": "this model takes no image input"}}, got["no_pictures"])
     if status != 200:
         return JSONResponse({"error": {"message": f"your key {got['auth']} is bad", "code": "x"}}, status)
 
@@ -229,3 +232,21 @@ def test_a_cloud_model_in_ollama_counts_as_online(monkeypatch):
     monkeypatch.setattr(runtime_probe, "observed_context_window", lambda name: {"remote": name.endswith("cloud")})
     assert runtime_probe.where_it_runs("big:cloud", "http://localhost:11434") == "online"
     assert runtime_probe.where_it_runs("small", "http://localhost:11434") == "this computer"
+
+
+@pytest.mark.parametrize("status", [400, 500])
+def test_pictures_go_to_it_and_one_that_refuses_them_gets_words_from_then_on(world, monkeypatch, status):
+    from src.api import pictures
+    from src.services import attachments
+    from tests.smoke.test_media import B64
+    pictures.blind.clear()
+    monkeypatch.setattr(attachments, "read", lambda _f: "A tabby cat.")
+    add(world)
+    question = [{"role": "user", "content": [{"type": "text", "text": "Who is this?"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64," + B64}}]}]
+    assert said(ask(world, messages=question)) == "From far away." and got["body"]["messages"][-1]["content"][1]["type"] == "image_url"
+    got.update(no_pictures=status, pictured=[])
+    words = []
+    for _ in range(2):
+        assert said(ask(world, messages=question)) == "From far away."
+        words.append(got["body"]["messages"][-1]["content"])
+    assert got["pictured"] == [True, False, False] and "A tabby cat." in words[0]           # refused once, and not tried again
