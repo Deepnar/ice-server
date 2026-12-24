@@ -89,8 +89,7 @@ try:
 
     # JobYielded must not be catchable as an ordinary job failure, or the
     # runtime would mark the ledger row errored and burn a retry attempt.
-    check("JobYielded is not a subclass of anything the workers catch broadly",
-          issubclass(JobYielded, Exception) and JobYielded is not Exception)
+    check("no `except Exception` in a worker can swallow JobYielded", not issubclass(JobYielded, Exception))
 finally:
     rt_mod._active_runtime = saved
 

@@ -28,13 +28,17 @@ class _Request:
 
 @pytest.mark.skipif(not os.getenv("ICE_TEST_DATABASE"),
                     reason="requires a disposable PostgreSQL database")
+async def _loads_nothing(*_a):
+    pass
+
+
 def test_route_native_stream_and_failure_postflight(monkeypatch):
     monkeypatch.setattr(main.settings, "memory_source_gate_enabled", False)
     model_vector = [1.0] + [0.0] * 1023
     enqueued = []
     active = {'count': 0}
     runtime = SimpleNamespace(
-        note_user_activity=lambda: None,
+        message_arrived=lambda: None, message_prepared=lambda: None,
         generation_started=lambda: active.update(count=active['count'] + 1),
         generation_finished=lambda: active.update(count=active['count'] - 1),
         notify_work_unit=lambda *_a, **_k: None,
@@ -51,6 +55,7 @@ def test_route_native_stream_and_failure_postflight(monkeypatch):
     monkeypatch.setattr(main, "serving_window", lambda *_a: 8192)
     monkeypatch.setattr(main, "log_window_truth", lambda *_a: None)
     monkeypatch.setattr(main, "get_fallback_model", lambda: "controlled-local")
+    monkeypatch.setattr(main, "load_ahead", _loads_nothing)
     monkeypatch.setattr(memory_preparation, "conversation_summary_block", lambda *_a, **_k: None)
     monkeypatch.setattr(main, "record_graph_access", lambda *_a, **_k: None)
 

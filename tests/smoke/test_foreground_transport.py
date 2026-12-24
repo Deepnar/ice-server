@@ -78,7 +78,7 @@ def test_native_stream_content_usage_and_thinking_separation():
     stream, state = asyncio.run(_collect(_response(raw[:17], raw[17:]), request))
     assert state["complete"] is True
     assert _parse_sse_text(stream)[0] == "OK."
-    assert "private reasoning" not in stream
+    assert '"delta": {"reasoning_content": "private reasoning"}' in stream and '"content": "private' not in stream      # beside the answer, never in it
     assert _extract_usage(stream) == {
         "prompt_tokens": 33, "completion_tokens": 2, "total_tokens": 35}
     assert stream.endswith("data: [DONE]\n\n")
