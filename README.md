@@ -130,6 +130,8 @@ This gives Claude Code, Codex, OpenCode and Pi the same memory, each through its
 - What it can do: look something up (`ice_context`), the story of one thing or decision (`ice_why`), what was said last (`ice_recent`), where something is
   defined (`ice_where`), keep a note you asked for (`ice_remember`), and read or add to a project's rules, decisions and tasks (`ice_project`). A project is
   found by the folder the agent works in.
+- **Your code**: `ice code add ~/projects/shop` lets ICE read that folder, never change it. ICE then knows where everything in it is defined, follows your commits and edits, and
+  keeps that project's rules and decisions with it. It reads Python, TypeScript, JavaScript, Go, Rust, Java, C, C++ and C#; what `.gitignore` leaves out is left out here too.
 - **It cannot delete, approve or change settings.** Everything ICE can do is at `/mcp/all`, about 3,000 tokens of tools, for an agent you want to look after ICE itself.
 - `ice connect` also installs a short note (a "skill") that tells the agent when to ask, and when not to.
 
