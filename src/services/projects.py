@@ -40,7 +40,7 @@ def _slugify(name: str) -> str:
 
 
 def resolve_project(db: Session, ref) -> Project:
-    """Project by UUID, slug, or name."""
+    """Project by UUID, slug, name, or a folder: the project whose code folder it is, or lies in."""
     try:
         proj = db.query(Project).filter_by(id=uuid.UUID(str(ref))).first()
         if proj:
@@ -49,6 +49,9 @@ def resolve_project(db: Session, ref) -> Project:
         pass
     proj = (db.query(Project).filter_by(slug=str(ref)).first()
             or db.query(Project).filter_by(name=str(ref)).first())
+    if not proj and Path(str(ref)).is_absolute():
+        inside = [(len(root), p) for p in db.query(Project).all() for root in p.roots or [] if Path(str(ref)).is_relative_to(root)]
+        proj = max(inside, key=lambda i: i[0])[1] if inside else None
     if not proj:
         raise NotFoundError(f"Project not found: {ref}")
     return proj

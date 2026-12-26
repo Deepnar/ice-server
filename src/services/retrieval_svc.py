@@ -87,11 +87,12 @@ def _get_classifier():
 
 
 def context_for(db: Session, task_text: str, scope: Optional[dict] = None,
-                budget: Optional[int] = None) -> dict:
+                budget: Optional[int] = None, *, limit: Optional[int] = None, also=()) -> dict:
     """Classify → memory-decision → orchestrate, returning structured
     fragments. An explicit pull always orchestrates (spec rev 5): the B2
     decision is *reported* in the result, never used to answer empty-handed.
     First call in a headless process loads the classifier (one-time latency).
+    *limit*: at most this many tokens of memory. *also*: further searches for the same thing, in other words.
     """
     from src.api.memory_decision import (
         decide_memory_retrieval,
@@ -164,11 +165,15 @@ def context_for(db: Session, task_text: str, scope: Optional[dict] = None,
         turn_count, total_tokens=total_tokens, classification=result,
         total_budget=total_budget,
     )
+    if limit:
+        orchestrator.max_retrieval_tokens = limit
+    more = [(words, classifier.embedder.encode(words, convert_to_tensor=False).tolist()) for words in also]
     fragments = orchestrator.retrieve(
         classification=result,
         conversation_id=str(own_conv_id) if own_conv_id else None,
         prompt_embedding=prompt_embedding,
         scope=scope,
+        **({"also": more} if more else {}),
     )
     record_graph_access(db, fragments, stage="context_returned")
     # E8: constraints FIRST whenever the task mentions their files — a

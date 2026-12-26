@@ -19,6 +19,8 @@ D8: writes apply immediately + journal — every tool call logs an
 journal CodexEvents with source="mcp_edit" (G17 vocabulary).
 """
 import argparse
+import asyncio
+import functools
 import subprocess
 import sys
 import time
@@ -46,6 +48,7 @@ logger = structlog.get_logger("ice.mcp")
 # because the harness passes `--directory <repo>`, which happens to set the CWD.
 _COMPOSE_FILE = REPO_ROOT / "docker" / "docker-compose.yml"
 _core = None
+inside_the_server = False                          # set by agents.py while /mcp is open
 
 
 # ── Boot (D6) ────────────────────────────────────────────────────────────────
@@ -99,6 +102,9 @@ def ensure_db() -> None:
 async def _lifespan(server):
     global _core
     from src.api.core import create_core
+    if inside_the_server:                          # its models and its background work are this one's too
+        yield {}
+        return
     _core = create_core()   # lease-checked: standby if the app owns maintenance
     logger.info("ice_mcp_core_started",
                 runtime_standby=_core.runtime.standby if _core.runtime else None)
@@ -124,6 +130,26 @@ mcp = FastMCP(
     ),
     lifespan=_lifespan,
 )
+
+
+def tool(server, searches: bool = False):
+    """Offer a function as a tool. It runs beside the server, not in it: a search of some seconds must not hold up what others are being answered.
+    *searches*: it needs the graphics card, so background work gives way as it does for a message."""
+    def offer(work):
+        @functools.wraps(work)
+        async def beside(*args, **kw):
+            from src.api.core import get_core
+            runtime = getattr(get_core(), "runtime", None) if searches else None
+            if runtime is not None:
+                runtime.message_arrived()
+            try:
+                return await asyncio.to_thread(work, *args, **kw)
+            finally:
+                if runtime is not None:
+                    runtime.message_prepared()
+        server.tool()(beside)
+        return work
+    return offer
 
 
 # ── Adapter helpers ──────────────────────────────────────────────────────────
@@ -158,7 +184,7 @@ def _bad_action(tool: str, action: str, valid: tuple) -> ValueError:
 
 # ── Composite tools (the in-loop brain) ──────────────────────────────────────
 
-@mcp.tool()
+@tool(mcp, searches=True)
 def ice_context(task: str, conversation_id: Optional[str] = None,
                 budget: Optional[int] = None,
                 project: Optional[str] = None) -> dict:
@@ -187,7 +213,7 @@ def ice_context(task: str, conversation_id: Optional[str] = None,
         return retrieval_svc.context_for(db, task, scope=scope, budget=budget)
 
 
-@mcp.tool()
+@tool(mcp)
 def ice_why(name: str) -> dict:
     """The story of an entity/idea/decision: its current note (description,
     typed links and backlinks) plus its evolution timeline — how the idea
@@ -199,7 +225,7 @@ def ice_why(name: str) -> dict:
     return {**view, "timeline": timeline["timeline"]}
 
 
-@mcp.tool()
+@tool(mcp)
 def ice_recent(conversation_id: Optional[str] = None, limit: int = 10,
                project: Optional[str] = None) -> list:
     """The most recent stored turns — what the user and ICE did last.
@@ -212,7 +238,7 @@ def ice_recent(conversation_id: Optional[str] = None, limit: int = 10,
                                           project=project)
 
 
-@mcp.tool()
+@tool(mcp)
 def ice_conventions() -> list:
     """The user's observed working conventions — active procedural patterns
     (recurring behaviors ICE has learned), strongest first."""
@@ -221,7 +247,7 @@ def ice_conventions() -> list:
         return retrieval_svc.conventions(db)
 
 
-@mcp.tool()
+@tool(mcp)
 def ice_where(symbol: str, project: Optional[str] = None) -> dict:
     """Locate a code symbol (function/class/module) in a registered project —
     definition file:line, signature, and docstring summary from the code
@@ -234,7 +260,7 @@ def ice_where(symbol: str, project: Optional[str] = None) -> dict:
         return graph_svc.where_symbol(db, symbol, project=project)
 
 
-@mcp.tool()
+@tool(mcp)
 def ice_remember(text: str, target: str = "bookmark") -> dict:
     """Persist something worth keeping — applies immediately, journaled.
     target="bookmark" stores a permanent, decay-immune note that also feeds
@@ -244,13 +270,13 @@ def ice_remember(text: str, target: str = "bookmark") -> dict:
     _journal("ice_remember", target=target, words=len(text.split()))
     with _session() as db:
         if target == "bookmark":
-            return bookmarks_svc.remember_note(db, text, embedder=_embedder())
+            return bookmarks_svc.remember_note(db, text, embedder=_embedder(), by="assistant")
         return slots_svc.append_to_slot(db, target, text, updated_by="mcp_edit")
 
 
 # ── Micro tools (full user control, action-multiplexed) ─────────────────────
 
-@mcp.tool()
+@tool(mcp)
 def ice_slots(action: str, name: Optional[str] = None,
               content: Optional[str] = None, tier: str = "global",
               project: Optional[str] = None,
@@ -284,7 +310,7 @@ def ice_slots(action: str, name: Optional[str] = None,
     raise _bad_action("ice_slots", action, ("list", "get", "set"))
 
 
-@mcp.tool()
+@tool(mcp)
 def ice_graph(action: str, name: str, description: Optional[str] = None,
               t0: Optional[str] = None, t1: Optional[str] = None,
               include_expired: bool = False) -> dict:
@@ -309,7 +335,7 @@ def ice_graph(action: str, name: str, description: Optional[str] = None,
                       ("view", "edit", "edges", "timeline", "diff"))
 
 
-@mcp.tool()
+@tool(mcp)
 def ice_control(action: str, conversation_id: Optional[str] = None,
                 memory_scope_type: Optional[str] = None,
                 cluster_ids: Optional[list] = None,
@@ -460,7 +486,7 @@ def ice_control(action: str, conversation_id: Optional[str] = None,
                        "document_add", "document_enable", "document_disable"))
 
 
-@mcp.tool()
+@tool(mcp)
 def ice_bookmarks(action: str, turn_id: Optional[str] = None,
                   conversation_id: Optional[str] = None):
     """Bookmark control. action="list" → bookmarked turns (optionally

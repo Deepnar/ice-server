@@ -939,6 +939,8 @@ class Settings(BaseSettings):
     # relevance-filtered. It is bounded by the sitting instead: this session's
     # turns, plus the last turn of the previous one so a 31-minute break does
     # not amputate the thread.
+    # What a coding agent gets of the person's memory when it asks (/mcp), unless it asks for more. It sends its whole prompt again at every step.
+    agent_memory_tokens: int = 4_000
     recent_window_scope: str = "session"   # "session" | "count"
     recent_window_bridge_turns: int = 1
     recent_window_max_turns: int = 40      # marathon-sitting rail

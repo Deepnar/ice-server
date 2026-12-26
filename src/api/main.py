@@ -49,6 +49,7 @@ from src.api.routers import providers as providers_router
 from src.api.routers import topics as topics_router
 from src.api.routers.adapter import service_errors
 from src.classifier.classifier import PyTorchClassifier
+from src.mcp import agents
 from src.memory.branches import said_in
 from src.memory.conversation_stats import conversation_pressure
 from src.memory.models import Conversation, EpisodicMemory, MemorySlot
@@ -84,7 +85,8 @@ async def lifespan(app: FastAPI):
     # still happens at boot, not on the first request.
     classifier = core.classifier
     logger.info("Classifier loaded. ICE Proxy ready.")
-    yield
+    async with agents.doors_open():
+        yield
     await core.stop()
 
 
@@ -120,6 +122,7 @@ app.include_router(projects.router)
 app.include_router(providers_router.router)
 app.include_router(topics_router.router)
 app.include_router(user_control.router)
+app.router.routes.extend(agents.routes)          # /mcp, for coding agents
 
 
 @app.get("/health")
