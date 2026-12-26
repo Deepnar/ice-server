@@ -84,8 +84,8 @@ def notes_chat(project_id=None) -> uuid.UUID:
     return uuid.uuid5(NOTES_CONVERSATION_ID, str(project_id)) if project_id else NOTES_CONVERSATION_ID
 
 
-def store_note(db: Session, text: str, embedding=None, project_id=None) -> EpisodicMemory:
-    """*text*, told to ICE by the person outside any chat: a bookmarked, decay-immune, lossless exchange in the
+def store_note(db: Session, text: str, embedding=None, project_id=None, by: str = "user") -> EpisodicMemory:
+    """*text*, told to ICE by the person (or, *by* "assistant", written down by an agent: never the person's own words) outside any chat: a bookmarked, decay-immune, lossless exchange in the
     dedicated notes conversation. The caller commits."""
     chat = notes_chat(project_id)
     conv = db.query(Conversation).filter_by(id=chat).first()
@@ -101,7 +101,7 @@ def store_note(db: Session, text: str, embedding=None, project_id=None) -> Episo
         intent_tags=[],
         context_reliance="Zero_Shot",
         raw_text=text,
-        source_spans=single_provenance(text, "user"),
+        source_spans=single_provenance(text, by),
         embedding=embedding,
         lossless_flag=True,
         inject_raw=True,
@@ -116,14 +116,14 @@ def store_note(db: Session, text: str, embedding=None, project_id=None) -> Episo
     return turn
 
 
-def remember_note(db: Session, text: str, embedder=None, project_id=None) -> dict:
+def remember_note(db: Session, text: str, embedder=None, project_id=None, by: str = "user") -> dict:
     """ice_remember's bookmark branch (spec rev 6): keep *text* as a note and enqueue codex extraction — the same
     promotion bookmark_turn performs on chat turns."""
     embedding = None
     if embedder is not None:
         vec = embedder.encode(text, convert_to_tensor=False)
         embedding = vec.tolist() if hasattr(vec, "tolist") else list(vec)
-    turn = store_note(db, text, embedding, project_id)
+    turn = store_note(db, text, embedding, project_id, by)
     out = {"id": str(turn.id), "conversation_id": str(turn.conversation_id),
            "stored": True, "bookmarked": True}   # capture before commit
     batch_id = str(turn.batch_id)
