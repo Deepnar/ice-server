@@ -65,6 +65,62 @@ update() {
   compose build ice; compose up -d; ready; doctor
 }
 
+# Coding agents: each is told ICE's address by its own command, for all projects, and gets a short note on when to use it.
+AGENTS="claude codex opencode pi"
+known() {  # what an agent says about ICE now; empty when it is not connected
+  case "$1" in
+    claude) claude mcp get ice 2>/dev/null | grep -E '^ +URL:' ;;
+    codex) codex mcp get ice 2>/dev/null | grep -E '^ +url:' ;;
+    opencode) grep -sE -A4 '"ice"' "${XDG_CONFIG_HOME:-$HOME/.config}"/opencode/opencode.json* | grep -E '/mcp"' ;;
+    pi) pi mcp list 2>/dev/null | grep -E '^ *ice\b' ;;
+  esac || true
+}
+skill_at() { if [ "$1" = claude ]; then echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ice"; else echo "$HOME/.agents/skills/ice"; fi; }
+
+connect() {
+  local agent at done=0 found="" said
+  for agent in ${@:-$AGENTS}; do
+    case " $AGENTS " in *" $agent "*) ;; *) echo "ICE can connect: $AGENTS. For any other agent, give it this address as an MCP server (streamable HTTP): $URL/mcp" >&2; return 1 ;; esac
+    command -v "$agent" >/dev/null 2>&1 && found="$found $agent" || { [ $# -eq 0 ] || echo "  $agent is not installed here."; }
+  done
+  [ -n "$found" ] || [ $# -eq 0 ] || return 1
+  [ -n "$found" ] || { echo "No coding agent found ($AGENTS). For any other, the address is $URL/mcp (streamable HTTP)."; return 1; }
+  for agent in $found; do
+    said="$(known "$agent")"
+    if [ -n "$said" ] && ! grep -qF "$URL/mcp" <<<"$said"; then
+      echo "  $agent: has something else named \"ice\" (${said#"${said%%[! ]*}"}). Nothing was changed. To replace it: ice disconnect $agent, then ice connect $agent"; continue
+    fi
+    if [ -z "$said" ]; then
+      case "$agent" in
+        claude) said="$(claude mcp add --transport http --scope user ice "$URL/mcp" 2>&1)" ;;
+        codex) said="$(codex mcp add ice --url "$URL/mcp" 2>&1)" ;;
+        opencode) said="$(opencode mcp add ice --url "$URL/mcp" --global 2>&1)" ;;
+        pi) said="$(pi mcp add ice --url "$URL/mcp" 2>&1)" ;;
+      esac || { echo "  $agent: could not be connected. It said: $said"; continue; }
+    fi
+    at="$(skill_at "$agent")"; mkdir -p "$at"; cp src/mcp/skill/ice/SKILL.md "$at/SKILL.md"
+    echo "  $agent: connected. It asks ICE by itself when it needs to; new sessions have it."; done=1
+  done
+  [ "$done" = 0 ] || echo "To take ICE out again: ice disconnect"
+}
+
+disconnect() {
+  local agent at keep="" file
+  for agent in ${@:-$AGENTS}; do
+    command -v "$agent" >/dev/null 2>&1 || continue
+    [ -n "$(known "$agent")" ] || continue
+    case "$agent" in
+      claude) claude mcp remove --scope user ice ;;
+      codex) codex mcp remove ice ;;
+      pi) pi mcp remove ice ;;
+      opencode) for file in "${XDG_CONFIG_HOME:-$HOME/.config}"/opencode/opencode.json*; do [ -f "$file" ] && echo "  opencode has no command for it: delete the \"ice\" entry under \"mcp\" in $file"; done ;;
+    esac || echo "  $agent: could not be changed"
+  done
+  [ -n "$(known claude)" ] || rm -rf "$(skill_at claude)"
+  for agent in codex opencode pi; do command -v "$agent" >/dev/null 2>&1 && [ -n "$(known "$agent")" ] && keep=1; done
+  [ -n "$keep" ] || rm -rf "$(skill_at codex)"
+}
+
 case "${1:-help}" in
   start) compose up -d; ready; echo "ICE is running: $URL" ;;
   stop) compose stop; echo "ICE is stopped. Its memories stay." ;;
@@ -75,6 +131,8 @@ case "${1:-help}" in
   backup) shift; backup "$@" ;;
   restore) shift; restore "$@" ;;
   update) update ;;
+  connect) shift; connect "$@" ;;
+  disconnect) shift; disconnect "$@" ;;
   models) shift; compose exec ice python -m src.services.providers "${@:-list}" ;;
   *) cat <<'H'
 ice start      start ICE                ice stop       stop it; memories stay
@@ -82,6 +140,7 @@ ice open       open the chat page       ice restart    start it again
 ice doctor     what is missing          ice logs       what it is doing (ice logs db: the database)
 ice backup     save every memory        ice restore F  bring a backup back
 ice models     models from other servers: ice models add openrouter | list | remove NAME
+ice connect    give Claude Code, Codex, OpenCode and Pi this memory (ice connect codex: only that one); ice disconnect
 ice update     back up, then get the newest version
 H
   ;;
