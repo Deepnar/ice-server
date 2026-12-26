@@ -115,6 +115,24 @@ story: 15 seconds until the model begins, instead of 52). That needs some more m
 | `GET /export` | every memory in one zip of plain text files. The exact copy that can be put back is `./ice backup` and `./ice restore` |
 | `GET /doctor` | what works and what is missing |
 
+## For coding agents
+
+```bash
+ice connect
+```
+
+This gives Claude Code, Codex, OpenCode and Pi the same memory, each through its own command, for all your projects (`ice connect codex`: only that one;
+`ice disconnect` takes it out). They have it inside T3 Code too, which starts them with your own settings. Any other agent that speaks MCP takes the address
+`http://localhost:8000/mcp` (streamable HTTP).
+
+- **The agent asks when it needs to.** ICE puts nothing into its prompt by itself. An agent sends its whole prompt again at every step, so an answer holds at most
+  4,000 tokens unless the agent asks for more (the setting `agent_memory_tokens`), and the tools together take about 1,000.
+- What it can do: look something up (`ice_context`), the story of one thing or decision (`ice_why`), what was said last (`ice_recent`), where something is
+  defined (`ice_where`), keep a note you asked for (`ice_remember`), and read or add to a project's rules, decisions and tasks (`ice_project`). A project is
+  found by the folder the agent works in.
+- **It cannot delete, approve or change settings.** Everything ICE can do is at `/mcp/all`, about 3,000 tokens of tools, for an agent you want to look after ICE itself.
+- `ice connect` also installs a short note (a "skill") that tells the agent when to ask, and when not to.
+
 ## Models from other servers
 
 ICE answers with a model in Ollama. It can also ask one elsewhere, and its memory works the same:
