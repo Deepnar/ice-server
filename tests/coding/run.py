@@ -5,16 +5,15 @@
     python -m tests.coding.run show FOLDER                 the table
 
 nothing   the agent has the project and nothing else
-asks      ICE is connected as `ice connect` does it: tools at /mcp and the skill; the agent decides whether to ask
+asks      ICE is connected as `ice connect` does it: tools at /mcp and the skill; the agent decides whether to ask. It cannot keep notes: one run would help the next
 given     ICE's memory for the task stands in front of it, as a hook would put it there; no tools
 file      the same knowledge as an AGENTS.md kept by hand: what a careful person can do without ICE
 
-ICE is at ICE_URL (http://localhost:8017). The agent is Codex with a model in Ollama (AGENT_MODEL, gpt-oss), in FOLDER/home, never with the person's own settings; it may write in FOLDER/larder only and has no
-internet. Repeats: TIMES (2).
+ICE is at ICE_URL (http://localhost:8017). The agent is Codex with a model in Ollama (AGENT_MODEL, inkling-2-mini:26b-a5b), in a box (bubblewrap) that holds the programs of this computer, the project and a new home folder,
+nothing else: no settings of the person's, no other runs, not this test. Its commands have no internet. Repeats: TIMES (2).
 """
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +29,7 @@ HERE = Path(__file__).parent
 PROJECT = HERE / "project"
 SITUATIONS = ("nothing", "asks", "given", "file")
 ICE = os.environ.get("ICE_URL", "http://localhost:8017")
-MODEL = os.environ.get("AGENT_MODEL", "gpt-oss:latest")
+MODEL = os.environ.get("AGENT_MODEL", "inkling-2-mini:26b-a5b")
 
 
 def ice(method, path, body=None):
@@ -72,15 +71,27 @@ def fill(folder: Path):
 
 
 def home(folder: Path, situation: str) -> Path:
-    """A home folder of the agent's own."""
-    at = folder / "home" / situation
+    """A home folder of the agent's own, new each time: nothing is left of the run before."""
+    at = folder / "home"
+    shutil.rmtree(at, ignore_errors=True)
     (at / ".codex").mkdir(parents=True, exist_ok=True)
     settings = 'web_search = "disabled"\n'
     if situation == "asks":
-        settings += f'[mcp_servers.ice]\nurl = "{ICE}/mcp"\ndefault_tools_approval_mode = "approve"\n'
+        settings += f'[mcp_servers.ice]\nurl = "{ICE}/mcp"\ndefault_tools_approval_mode = "approve"\ndisabled_tools = ["ice_remember"]\n'
         shutil.copytree(HERE.parents[1] / "src/mcp/skill/ice", at / ".agents/skills/ice", dirs_exist_ok=True)
     (at / ".codex/config.toml").write_text(settings)
     return at
+
+
+def boxed(folder: Path, work: Path) -> list:
+    """The command that shuts a program in with the project and FOLDER/home."""
+    codex = Path(shutil.which("codex")).resolve()
+    inside = ["bwrap", "--unshare-pid", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+    for part in ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64"):
+        inside += ["--symlink", os.readlink(part), part] if os.path.islink(part) else ["--ro-bind", part, part] if os.path.exists(part) else []
+    resolver = os.path.realpath("/etc/resolv.conf")
+    return [*inside, *(["--ro-bind", resolver, resolver] if not resolver.startswith("/etc") and os.path.exists(resolver) else []), "--ro-bind", str(codex.parents[1]), "/opt/codex",
+            "--bind", str(folder / "home"), str(Path.home()), "--bind", str(work), str(work), "--chdir", str(work), f"/opt/codex/{codex.relative_to(codex.parents[1])}"]
 
 
 def do(folder: Path, situation: str, task, time_no: int) -> dict:
@@ -94,10 +105,11 @@ def do(folder: Path, situation: str, task, time_no: int) -> dict:
         text = memory.get("text") or ""
         given = len(text) // 4
         ask = f"{text}\n\n---\n\nThe task: {task.ask}"
-    environment = {k: v for k, v in os.environ.items() if not re.match("CODEX|CLAUDE|XDG|OPENAI|OPENROUTER|DATABASE|ICE", k)} | {"HOME": str(home(folder, situation))}
+    home(folder, situation)
+    environment = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(Path.home()), "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
     started = time.time()
     try:
-        out = subprocess.run(["codex", "exec", "--json", "--oss", "--local-provider", "ollama", "-m", MODEL, "-s", "workspace-write", "-C", str(work), ask],
+        out = subprocess.run([*boxed(folder, work), "exec", "--json", "--oss", "--local-provider", "ollama", "-m", MODEL, "-s", "workspace-write", "-C", str(work), ask],
                              env=environment, capture_output=True, text=True, timeout=400, stdin=subprocess.DEVNULL).stdout
     except subprocess.TimeoutExpired as late:
         out = (late.stdout or b"").decode()
@@ -109,7 +121,7 @@ def do(folder: Path, situation: str, task, time_no: int) -> dict:
     subprocess.run(["git", "-C", str(work), "add", "-N", "."], capture_output=True)
     return {"right": passes(work, task), "finished": bool(used), "seconds": round(seconds), "read": used.get("input_tokens"), "written": used.get("output_tokens"),
             "steps": sum(i.get("type") in ("command_execution", "file_change", "mcp_tool_call") for i in items), "asked": [[i.get("tool"), i.get("arguments")] for i in asked],
-            "memory": given or sum(len(json.dumps(i.get("result") or "")) // 4 for i in asked), "peeked": "tests/coding" in out,
+            "memory": given or sum(len(json.dumps(i.get("result") or "")) // 4 for i in asked), "broken": sum(e.get("type") == "error" for e in events),
             "said": next((i.get("text", "") for i in reversed(items) if i.get("type") == "agent_message"), ""),
             "work": subprocess.run(["git", "-C", str(work), "diff"], capture_output=True, text=True).stdout}
 
