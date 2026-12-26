@@ -49,6 +49,7 @@ from src.memory.store_meta import (
     set_meta,
     stamp_embedding,
 )
+from src.services.topics import SAME_AREA
 
 logger = structlog.get_logger("ice.memory.reembed")
 
@@ -143,6 +144,10 @@ RULES: dict[str, TableRule] = {
         kind="text", id_col="(conversation_id::text || ':' || ordinal::text)",
         select_sql=("SELECT conversation_id::text || ':' || ordinal::text AS id, text AS src "
                     "FROM conversation_notes")),
+    "topic_parts": TableRule(
+        kind="text",
+        select_sql="SELECT id, subject || CASE WHEN about = '' THEN '' ELSE ': ' || about END AS src FROM topic_parts",
+        transform=lambda words: SAME_AREA + words),
     "context_clusters": TableRule(kind="centroid"),
 }
 

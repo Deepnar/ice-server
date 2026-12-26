@@ -176,6 +176,7 @@ class Settings(BaseSettings):
     maintenance_intervals: dict[str, int] = {
         "cluster_assignment": 1800,
         "cluster_merge": 10800,
+        "topics": 1800,
         "chunk_pending_documents": 7200,
         "write_pending_pieces": 600,
         "decay_episodic": 5400,
@@ -819,6 +820,13 @@ class Settings(BaseSettings):
     # many reinforcements, and the pattern is retired.
     procedural_stale_days: int = 180
     procedural_min_reinforcement: int = 3
+
+    # Topics across all chats (src/workers/topics.py): how long one turn of sorting lasts before other background work gets its turn,
+    # and how many of the nearest exchanges are looked at for a topic the person has just made.
+    # How alike in meaning, on average, the subjects of one topic are. Higher: more and narrower topics.
+    topics_alike: float = 0.62
+    topics_run_seconds: int = 180
+    topics_fill_subjects: int = 120
 
     # ── G9: clustering (C5 v5) ─────────────────────────────────────────────
     # The assignment bar, the merge bars, and the bonuses that adjust raw

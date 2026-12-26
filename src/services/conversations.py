@@ -51,7 +51,7 @@ from src.memory.models import (
     SessionReplay,
     SessionSummary,
 )
-from src.services import attachments, feedback
+from src.services import attachments, feedback, topics
 from src.services.errors import ConflictError, NotFoundError, ValidationError
 
 logger = structlog.get_logger("ice.services.conversations")
@@ -183,6 +183,10 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
         other_refs = db.query(EpisodicMemory).filter(
             EpisodicMemory.cluster_id == cid,
             EpisodicMemory.conversation_id.not_in(convs)).count()
+        cluster = db.get(ContextCluster, cid)
+        if cluster is not None and cluster.topic and (cluster.named_by_person or cluster.removed_at or db.query(ColdStorage.id).filter(
+                ColdStorage.cluster_ids.any(cid), ColdStorage.conversation_id.not_in(convs)).first()):
+            continue                     # a topic the person named or removed stays theirs; one that holds older exchanges is not empty
         if other_links == 0 and other_refs == 0:
             empty_clusters.append(cid)
         elif cid in born_here:
@@ -301,6 +305,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
     for c in convs:
         feedback.forget(db, turn_ids, c)
     attachments.forget(db, turn_ids)
+    topics.forget(db, [*turn_ids, *(i for (i,) in db.query(ColdStorage.id).filter(ColdStorage.conversation_id.in_(convs)))])
     db.query(ColdStorage).filter(ColdStorage.conversation_id.in_(convs)).delete(
         synchronize_session=False)
 
@@ -459,6 +464,7 @@ def apply_forget(db: Session, item_content: dict) -> dict:
             synchronize_session=False)
         feedback.forget(db, turn_ids)
         attachments.forget(db, turn_ids)
+        topics.forget(db, turn_ids)
         deleted_turns = db.query(EpisodicMemory).filter(
             EpisodicMemory.id.in_(turn_ids)).delete(
             synchronize_session=False)

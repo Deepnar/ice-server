@@ -11,9 +11,9 @@ from src.services.errors import NotFoundError
 
 
 def list_subjects(db: Session, search: str = "", chat_id: str = "", limit: int = 50, offset: int = 0) -> dict:
-    """What chats have been about, as ICE sorted them: a name, its chat, how many exchanges. Largest first."""
+    """The subjects inside each chat, as ICE sorted them: a name, its chat, how many exchanges. Largest first. Across chats: topics.py."""
     from src.services.errors import ValidationError
-    params, where = {"limit": max(1, min(limit, 200)), "offset": max(0, offset)}, "TRUE"
+    params, where = {"limit": max(1, min(limit, 200)), "offset": max(0, offset)}, "NOT c.topic"
     if chat_id:
         try:
             params["chat"] = uuid.UUID(chat_id)
@@ -33,7 +33,7 @@ def list_subjects(db: Session, search: str = "", chat_id: str = "", limit: int =
 
 
 def create_cluster(db: Session, name: str, description: str = "") -> dict:
-    cluster = ContextCluster(name=name, description=description,
+    cluster = ContextCluster(name=name, description=description, topic=True, named_by_person=True,
                              created_at=datetime.now(timezone.utc))
     db.add(cluster)
     db.commit()

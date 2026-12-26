@@ -17,6 +17,7 @@ from sqlalchemy import (
     LargeBinary,
     Text,
     event,
+    func,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import declarative_base, deferred, relationship
@@ -257,7 +258,47 @@ class ContextCluster(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
     updated_at = Column(DateTime(timezone=True), default=utcnow)
     embedding = Column(Vector(1024), nullable=True)
-    
+    # A topic goes across chats (src/services/topics.py); every other row is a subject inside one chat.
+    topic = Column(Boolean, nullable=False, default=False, server_default="false")
+    named_by_person = Column(Boolean, nullable=False, default=False, server_default="false")
+    named_at = Column(Integer, nullable=False, default=0, server_default="0")     # how far it had grown when ICE last named it
+    called_before = Column(ARRAY(Text), nullable=False, default=[], server_default="{}")
+    joined_into = Column(UUID(as_uuid=True), ForeignKey("context_clusters.id", ondelete="SET NULL"), nullable=True)
+    removed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class TopicPart(Base):
+    """One subject of one chat in a few words: what topics are made of. A topic the person made begins with one that holds its name."""
+    __tablename__ = "topic_parts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    topic_id = Column(UUID(as_uuid=True), ForeignKey("context_clusters.id", ondelete="CASCADE"), nullable=False, index=True)
+    conversation_id = Column(UUID(as_uuid=True), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=True, index=True)
+    subject = Column(Text, nullable=False)
+    about = Column(Text, nullable=False, default="", server_default="")
+    exchanges = Column(ARRAY(UUID(as_uuid=True)), nullable=False, default=[], server_default="{}")
+    embedding = Column(Vector(1024), nullable=True)
+    at = Column(DateTime(timezone=True), nullable=False, default=utcnow, server_default=func.now())
+
+
+class TopicRead(Base):
+    """An exchange ICE has sorted, whether or not it went into a topic."""
+    __tablename__ = "topic_read"
+
+    exchange_id = Column(UUID(as_uuid=True), primary_key=True)
+    at = Column(DateTime(timezone=True), nullable=False, default=utcnow, server_default=func.now())
+
+
+class TopicSays(Base):
+    """The person put this exchange into a topic, or took it out. ICE does not go against it."""
+    __tablename__ = "topic_says"
+
+    exchange_id = Column(UUID(as_uuid=True), primary_key=True)
+    topic_id = Column(UUID(as_uuid=True), ForeignKey("context_clusters.id", ondelete="CASCADE"), primary_key=True)
+    belongs = Column(Boolean, nullable=False)
+    at = Column(DateTime(timezone=True), nullable=False, default=utcnow, server_default=func.now())
+
+
 class CodexEntity(Base):
     __tablename__ = "codex_entities"
 

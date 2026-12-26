@@ -20,6 +20,7 @@ from src.memory.models import (
     EpisodicMemory,
 )
 from src.services.errors import NotFoundError, ValidationError
+from src.services.topics import family
 
 #: C6: the scope vocabulary is CLOSED. `set_scope` used to accept any string
 #: and store it verbatim, and main.py only branched on 'none'/'project' — so a
@@ -168,9 +169,9 @@ def get_scope(db: Session, conv_id: str) -> dict:
     }
 
 
-def resolve_retrieval_scope(db: Session, conv: Optional[Conversation], look_in: Optional[list] = None, only_this_chat: bool = False) -> dict:
+def resolve_retrieval_scope(db: Session, conv: Optional[Conversation], look_in: Optional[list] = None, only_this_chat: bool = False, topics: Optional[list] = None) -> dict:
     """What this chat may search (`_chosen_scope`), kept to its own version of every chat (src/memory/branches.py)."""
-    scope = {"conversation_ids": branches.with_beginnings(db, [conv.id])} if only_this_chat and conv is not None else _chosen_scope(db, conv, look_in)
+    scope = {"conversation_ids": branches.with_beginnings(db, [conv.id])} if only_this_chat and conv is not None else _chosen_scope(db, conv, look_in, topics)
     named = [*(look_in or []), *((conv.included_conversation_ids or []) if conv is not None and conv.memory_scope_type == "manual" else [])]
     not_here = branches.unheard(db, conv.id if conv is not None else None, named)
     if not_here.messages:
@@ -180,7 +181,7 @@ def resolve_retrieval_scope(db: Session, conv: Optional[Conversation], look_in: 
     return scope
 
 
-def _chosen_scope(db: Session, conv: Optional[Conversation], look_in: Optional[list] = None) -> dict:
+def _chosen_scope(db: Session, conv: Optional[Conversation], look_in: Optional[list] = None, topics: Optional[list] = None) -> dict:
     """C6: the ONE place a conversation row becomes a retrieval scope dict.
 
     Both request paths call this — `chat_completions` and `retrieval_svc.
@@ -209,6 +210,12 @@ def _chosen_scope(db: Session, conv: Optional[Conversation], look_in: Optional[l
 
     *look_in* — conversations named for this one message ("@that chat"). It
     replaces everything above: this conversation and those, nothing else.
+    *topics* — the same with topics: what is in any of them, whichever chat it
+    was said in, beside the chats named with them.
+
+    A chat that uses chosen topics (`cluster_ids`) searches what is in any of
+    them and always itself (`cluster_own`): within everything or its project,
+    or, in a "manual" chat, together with the chats picked there.
 
     Explicitly chosen clusters are marked `cluster_ids_explicit` so the
     orchestrator's automatic picker cannot overwrite them (it did: a hand-
@@ -218,6 +225,15 @@ def _chosen_scope(db: Session, conv: Optional[Conversation], look_in: Optional[l
     if conv is None:
         apart = kept_apart(db)
         return {"exclude_conversation_ids": sorted(apart)} if apart else scope
+
+    if topics:
+        named = branches.with_beginnings(db, [conv.id, *(look_in or [])])
+        scope.update(cluster_ids=family(db, topics), cluster_ids_explicit=True, cluster_own=named)
+        if apart := kept_apart(db, conv) - set(named):
+            scope["exclude_conversation_ids"] = sorted(apart)
+        if conv.project_id:
+            scope["project_id"] = str(conv.project_id)
+        return scope
 
     if look_in:
         scope["conversation_ids"] = branches.with_beginnings(db, [conv.id, *look_in])
@@ -253,8 +269,9 @@ def _chosen_scope(db: Session, conv: Optional[Conversation], look_in: Optional[l
         scope["conversation_ids"] = list(dict.fromkeys([*(str(c.id) for c in proj_convs), *own]))
 
     if conv.cluster_ids:
-        scope["cluster_ids"] = [str(cid) for cid in conv.cluster_ids]
+        scope["cluster_ids"] = family(db, conv.cluster_ids)
         scope["cluster_ids_explicit"] = True
+        scope["cluster_own"] = scope.pop("conversation_ids") if conv.memory_scope_type == "manual" else own
 
     # Exclusions apply in every mode (user decision 2026-07-28) — an exclusion
     # you set is an exclusion that holds, with no hidden precondition on how
@@ -262,6 +279,8 @@ def _chosen_scope(db: Session, conv: Optional[Conversation], look_in: Optional[l
     excluded = {str(cid) for cid in branches.versions(db, conv.excluded_conversation_ids or [])}
     if conv.memory_scope_type not in ("manual", "chat"):
         excluded |= kept_apart(db, conv)
+    elif conv.memory_scope_type == "manual" and conv.cluster_ids:       # a topic does not open a chat kept to itself; picking that chat does
+        excluded |= kept_apart(db, conv) - set(scope["cluster_own"])
     if excluded:
         scope["exclude_conversation_ids"] = sorted(excluded)
         # Subtract from the closed set too, so an excluded conversation cannot
@@ -271,9 +290,10 @@ def _chosen_scope(db: Session, conv: Optional[Conversation], look_in: Optional[l
         if scope.get("conversation_ids") is not None:
             scope["conversation_ids"] = [
                 cid for cid in scope["conversation_ids"] if cid not in excluded]
+        if scope.get("cluster_own"):
+            scope["cluster_own"] = [cid for cid in scope["cluster_own"] if cid not in excluded]
     if conv.excluded_cluster_ids:
-        scope["exclude_cluster_ids"] = [
-            str(cid) for cid in conv.excluded_cluster_ids]
+        scope["exclude_cluster_ids"] = family(db, conv.excluded_cluster_ids)
 
     _apply_document_visibility(db, conv, scope)
     return scope
@@ -321,6 +341,8 @@ def _apply_document_visibility(db: Session, conv: Conversation,
     # enabled — C6's rule that an exclusion has no hidden precondition.
     excluded = set(scope.get("exclude_conversation_ids") or ())
     enabled -= excluded
+    if scope.get("cluster_own") is not None:
+        scope["cluster_own"] = [*scope["cluster_own"], *sorted(enabled)]
 
     if scope.get("conversation_ids") is not None:
         present = set(scope["conversation_ids"])

@@ -326,7 +326,8 @@ def _run_cluster_assignment(db, conversation_ids=None) -> dict:
         WHERE e.is_private = FALSE
           {conv_filter}
           AND NOT EXISTS (
-            SELECT 1 FROM episodic_cluster_links l WHERE l.episodic_id = e.id
+            SELECT 1 FROM episodic_cluster_links l JOIN context_clusters c ON c.id = l.cluster_id AND NOT c.topic
+            WHERE l.episodic_id = e.id
         )
         ORDER BY e.timestamp ASC
         LIMIT :limit

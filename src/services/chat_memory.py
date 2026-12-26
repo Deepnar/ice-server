@@ -43,10 +43,11 @@ def readable_chats(db: Session, values, me=None) -> list[uuid.UUID]:
     return ids
 
 
-def _subjects(db: Session, values) -> list[uuid.UUID]:
-    ids = _ids(values, "subject")
+def topics_named(db: Session, values) -> list[uuid.UUID]:
+    """Topics, or subjects inside one chat, a person chose, checked."""
+    ids = _ids(values, "topic")
     if db.query(ContextCluster.id).filter(ContextCluster.id.in_(ids)).count() < len(ids):
-        raise NotFoundError("Subject not found")
+        raise NotFoundError("Topic not found")
     return ids
 
 
@@ -88,7 +89,11 @@ def _reach(db: Session, conv: Conversation) -> int:
     where, params = "", {"me": conv.version_of or conv.id, "out": scope.get("exclude_conversation_ids") or []}
     if scope.get("conversation_ids") is not None:
         where, params["only"] = "AND c.id = ANY(CAST(:only AS uuid[]))", scope["conversation_ids"]
-    elif scope.get("conversation_id"):
+    if scope.get("cluster_ids"):
+        where += """ AND (c.id = ANY(CAST(:own AS uuid[])) OR EXISTS (SELECT 1 FROM episodic_memory e JOIN episodic_cluster_links l ON l.episodic_id = e.id
+            WHERE e.conversation_id = c.id AND l.cluster_id = ANY(CAST(:topics AS uuid[]))))"""
+        params |= {"own": scope["cluster_own"], "topics": scope["cluster_ids"]}
+    if scope.get("conversation_id"):
         return 0
     return db.execute(text(f"""SELECT count(DISTINCT coalesce(c.version_of, c.id)) FROM conversations c WHERE c.kind = 'chat' AND coalesce(c.version_of, c.id) <> :me AND c.memory_scope_type <> 'none'
         AND c.id <> ALL(CAST(:out AS uuid[])) {where} AND EXISTS (SELECT 1 FROM episodic_memory e WHERE e.conversation_id = c.id)"""), params).scalar()
@@ -116,9 +121,9 @@ def choose(db: Session, chat_id: str, *, use: str | None = None, project: str | 
     kept = {"everything": "all" if place else "auto"}.get(use, USES[use])
     scoping.set_scope(db, str(conv.id), kept, project="" if use == "private" or (project is not None and not place) else str(place) if project else None,
                       included_conversation_ids=picked,
-                      cluster_ids=None if subjects is None else _subjects(db, subjects),
+                      cluster_ids=None if subjects is None else topics_named(db, subjects),
                       excluded_conversation_ids=None if leave_out_chats is None else [i for i in _ids(leave_out_chats, "chat") if i != conv.id],
-                      excluded_cluster_ids=None if leave_out_subjects is None else _subjects(db, leave_out_subjects))
+                      excluded_cluster_ids=None if leave_out_subjects is None else topics_named(db, leave_out_subjects))
     if used_elsewhere is not None:
         conv.used_elsewhere = used_elsewhere
         scoping.branches_alike(db, conv)
