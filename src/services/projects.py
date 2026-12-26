@@ -405,6 +405,10 @@ def decision_add(db: Session, ref, decision: str, rationale: str = "",
         "type": decision_type,
     }, _embed(text_), None, origin="manual")
     out["type"] = decision_type
+    if out["status"] in ("recorded", "both_stand", "superseded"):
+        from src.workers.runtime import get_runtime
+        if runtime := get_runtime():
+            runtime.enqueue("decision_facts", decision_id=out["id"])
     return out
 
 

@@ -717,7 +717,8 @@ canonicaliser — and serve display, filtering and one-hop navigation, never ide
 Tables (migration `c0d4e7f1a2b3`): **codex_facts** (text, text_sha256, speaker, modality ∈
 {asserted, shared, suggested, hypothetical, asked}, subject/relation/object, negated,
 embedding, confidence = NLI entailment, support_count, decayed usage + last_used_at,
-mentioned_at = the source turn's time, valid_from / valid_until, superseded_by, flags);
+mentioned_at = the source turn's time, valid_from / valid_until, superseded_by, changed_by = the
+project decision that says otherwise since (§12.3), flags);
 **codex_fact_sources** (every supporting turn: source_batch, episodic_id, conversation_id,
 the cited window(s), the quote, recorded_at, verification — no FK cascade from
 conversations, so deletion goes through the C10 service); **codex_fact_entities** (fact ↔
@@ -1979,6 +1980,11 @@ out: asked for rules straight away, the same model made rules out of 9 of 16. Th
 **One way to write a decision**: `decision_extractor.reconcile_and_insert`, for what is read from chats and commits and for what a person or an agent enters (`projects.decision_add`). Alike ≥ `decision_duplicate_threshold` (0.95), same kind, same files: the same one, nothing is asked. Otherwise the up to five in force that are
 nearest in meaning (≥ `decision_conflict_threshold`, 0.6) go to the facts' own question in one call (`fact_extractor._ask_many`: the same? can both be true? about the same thing?). The same: not kept twice, but a limit the person gives is kept beside a rule that says the same. Not both true and about the same thing: the old
 one is closed (`valid_until`, `superseded_by`) with an audit row `decision_supersession`, and `review.undo` brings it back. No answer from the model: both stand, with a warning. A decision carries the time it was said, and one read late never replaces a later one (*outdated*, kept as history).
+
+**An older fact that a decision has changed says so** (`mark_changed_facts`, `codex_facts.changed_by`, 2026-12-26). Facts are only compared with older facts of the same speaker, so "the accountant wants tabs" (the person) stayed *current* after the assistant had moved to semicolons and the person had taken it. Now a new decision is laid beside the eight
+facts of the project's chats that are nearest in meaning, older than it and not from its own exchange, whoever said them (one background call; job `decision_facts` when a decision is entered by hand). A fact that says otherwise is not closed: it is shown as `[Fact; user, asserted; DATE; changed DATE] … (since then settled instead: RULE)`, following
+the decision's own replacements, and plain again once the decision is withdrawn (`changed_since`). A fact already marked by a decision in force is not asked about again. The question makes the model write what was so *then* and what is so *now* before it judges: asked yes or no, it said "no" to all but 3 of 13 changed facts. Over the examples tried, 25 of 28
+changed facts were found and 2 of 65 others marked wrongly.
 
 **What was decided goes with every message in the project** (`projects.settled`, `chat_rules`): the person's limits, then the decisions nearest in meaning to the message, as far as `project_rules_tokens` (800) reach; in the prompt under "What holds in this project", and first in what `ice_context` returns. What was settled in one exchange stands together under the beginning of what the person said then: a rule read out of an exchange may say "the file" without saying which, and asking the model to name it did not help. Before, only the
 three newest were shown, once at the start of a sitting. Limits are only given by hand (`/rules`, `ice_project` "limit", `POST /projects/{project}/decisions`); a file named in the task still puts its limit first (`constraints_for_task`, only within the project that was named).

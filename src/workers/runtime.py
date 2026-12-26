@@ -105,6 +105,8 @@ JOBS: dict[str, JobSpec] = {
     "project_reconcile":       JobSpec("src.coding.reconciler:reconcile_project", "cpu", needs_db=True),
     "project_poll":            JobSpec("src.coding.reconciler:poll_projects", "cpu", needs_db=True),
     "decision_extract":        JobSpec("src.workers.decision_extractor:run_decision_extraction", "gpu", needs_db=True),
+    # A decision entered by hand: which of the project's older facts it changed.
+    "decision_facts":          JobSpec("src.workers.decision_extractor:mark_changed_facts", "gpu", needs_db=True),
     # F10/F14: conversation import replay — a self-re-enqueueing sliced job
     # (event-only, no cadence). Each dispatch replays one ~10-min slice in the
     # gpu lane and re-enqueues the next, so an hours-long import never starves
@@ -132,7 +134,7 @@ ABOUT = {
     "batch_summarize": "Summarising older chats", "conversation_summary": "Summarising long chats",
     "maintenance_agent": "Checking memory for mistakes", "fine_tune": "Learning from your corrections",
     "project_reconcile": "Reading a project's new commits", "project_poll": "Looking for new commits",
-    "decision_extract": "Finding decisions in a project", "import_replay": "Importing chats",
+    "decision_extract": "Finding decisions in a project", "decision_facts": "Checking what a decision changed", "import_replay": "Importing chats",
     "ingest_document": "Reading a document", "ingest_folder": "Looking for new documents",
 }
 # Sent by the person, who is waiting for it: the chosen hours do not hold it back.

@@ -1560,11 +1560,13 @@ class HybridRetrievalOrchestrator:
                           AND f.id IN (SELECT fact_id FROM ({visible}) v)
                         ORDER BY f.valid_until DESC"""), {**params, "chosen": chosen}):
                     earlier.setdefault(successor, ident)
+            from src.workers.decision_extractor import changed_since
+            facts = {ident: self.db.get(CodexFact, ident) for ident in chosen}
+            settled = changed_since(self.db, facts.values()) if current else {}
             fragments = []
-            for ident in chosen:
-                fact = self.db.get(CodexFact, ident)
+            for ident, fact in facts.items():
                 previous = self.db.get(CodexFact, earlier[ident]) if ident in earlier else None
-                rendered = self._render_fact(fact, current=current, earlier=previous, ended=str(ident) not in still)
+                rendered = self._render_fact(fact, current=current, earlier=previous, ended=str(ident) not in still, settled=settled.get(ident))
                 rows = sources.get(ident, [])
                 self._fact_strength[str(ident)] = (fact.support_count or 1, fact.usage or 0.0)
                 fragments.append(ContextFragment(
@@ -1634,15 +1636,20 @@ class HybridRetrievalOrchestrator:
             self._leg_degraded("codex.facts.names", exc)
             return []
 
-    def _render_fact(self, fact, *, current, earlier=None, ended=True):
+    def _render_fact(self, fact, *, current, earlier=None, ended=True, settled=None):
         """D1: the sentence is what the model reads; one predecessor clause for a
         fact that replaced another (knowledge-update questions). *earlier* is the
-        newest replaced predecessor that is visible under this request's scope."""
+        newest replaced predecessor that is visible under this request's scope;
+        *settled* the project's decision that has since changed what it says."""
         state = "current" if fact.valid_until is None or not ended else f"replaced {fact.valid_until:%Y-%m-%d}"
+        if settled is not None and state == "current":
+            state = f"changed {settled.valid_from:%Y-%m-%d}"
         rendered = (f"[Fact; {fact.speaker}, {fact.modality}; {fact.mentioned_at:%Y-%m-%d}; {state}] "
                     f"{fact.text}")
         if current and earlier is not None:
             rendered += f" (earlier: {earlier.text} — until {earlier.valid_until:%Y-%m-%d})"
+        if settled is not None and state.startswith("changed"):
+            rendered += f" (since then settled instead: {settled.decision})"
         return rendered
 
     def _rerank(self, prompt, conversation_id, fused):

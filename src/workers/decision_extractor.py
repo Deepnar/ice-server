@@ -8,6 +8,8 @@ A new rule is compared with the ones in force that are nearest in meaning, in on
 beside it is replaced, journaled, and `review.undo` brings it back. When that call fails both stand, and the log says so. What was said earlier never
 replaces what was said later, in whatever order they are read.
 
+A new rule is also held against the facts from the project's chats (`mark_changed_facts`): "she wants tabs" is still what was said, but no longer how it is.
+
 Runs after each exchange of a chat in a project (post_flight) and, for commit messages, as the runtime job `decision_extract` (reconciler).
 """
 import uuid
@@ -24,6 +26,19 @@ logger = structlog.get_logger("ice.workers.decision_extractor")
 _USE_DEFAULT = object()
 MOST_READ = 12_000            # characters of one exchange: a final answer with its code and tables
 MOST_COMPARED = 5
+FACTS_COMPARED = 8
+NOT_HELD = ("asked", "suggested", "hypothetical")     # nobody goes by these
+
+# Asked yes or no, the model said "no" to all but 3 of 13 changed facts. Made to write what was so then and what is so now, it found 12; over all
+# 28 changed and 65 other facts tried, 25 and 2 wrongly (2026-12-26).
+CHANGED = """Something was settled in a project. Below it are sentences noted earlier from chats about the same project.
+
+For each earlier sentence write:
+- then: what it says is done, wanted or chosen, in a few words
+- now: what the settled rule says about that same thing, in a few words, or "nothing" when the rule is about another thing
+- so: "changed" when then and now cannot both be followed today; "same" when they agree or fit together; "other" when now is "nothing", or the sentence only asks, suggests, gives a reason or states a fact about the world
+
+"""
 
 PROMPT = '''Below is one exchange between a person and the assistant that works on their project, or the message of a commit. Find out whether it settled something that someone who works on this project later must know, because otherwise they would do it differently or wrongly.
 
@@ -79,7 +94,68 @@ def run_decision_extraction(db, project_id=None, text_content: str = "", source_
         return {"status": "not_read"}
     pid, when = uuid.UUID(str(project_id)), datetime.fromisoformat(when) if isinstance(when, str) else when
     kept = [reconcile_and_insert(db, pid, rule, _embed(rule["decision"]), source_batch, origin=origin, when=when) for rule in rules]
-    return {"status": "read", "rules": kept}
+    changed = [fact for rule in kept if rule["status"] in ("recorded", "both_stand", "superseded") for fact in mark_changed_facts(db, rule["id"], llm)["changed"]]
+    return {"status": "read", "rules": kept, **({"facts_changed": changed} if changed else {})}
+
+
+def mark_changed_facts(db, decision_id, llm=_USE_DEFAULT) -> dict:
+    """Mark the project's older facts that say otherwise than a decision in force, whoever said them. Nothing is taken out of use: a marked fact is shown with
+    what was settled since, and the mark means nothing once the decision is withdrawn (`changed_since`). One already marked by a decision in force keeps that
+    mark: if this decision replaced that one, the mark leads here, and if not, it is about something else."""
+    decision = db.get(Decision, uuid.UUID(str(decision_id)))
+    if decision is None or decision.valid_until is not None or decision.embedding is None:
+        return {"status": "noop", "changed": []}
+    near = db.execute(text("""
+        SELECT f.id, f.text FROM codex_facts f
+        WHERE f.valid_until IS NULL AND f.embedding IS NOT NULL AND f.mentioned_at < :when AND f.modality <> ALL(:not_held)
+          AND EXISTS (SELECT 1 FROM codex_fact_sources s JOIN conversations c ON c.id = s.conversation_id WHERE s.fact_id = f.id AND c.project_id = :pid)
+          AND NOT EXISTS (SELECT 1 FROM codex_fact_sources s WHERE s.fact_id = f.id AND (s.source_batch = CAST(:batch AS uuid) OR s.recorded_at >= :when))
+          AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.id = f.changed_by AND d.valid_until IS NULL)
+        ORDER BY f.embedding <=> CAST(:emb AS vector), f.id LIMIT :most
+    """), {"when": decision.valid_from, "not_held": list(NOT_HELD), "pid": decision.project_id, "batch": str(decision.source_batch) if decision.source_batch else None,
+           "emb": str([float(x) for x in decision.embedding]), "most": FACTS_COMPARED}).fetchall()
+    if not near:
+        return {"status": "noop", "changed": []}
+    if llm is _USE_DEFAULT:
+        from src.workers.maintenance_agent import make_llm_decider
+        llm = make_llm_decider(system=None)
+    names = [f"E{n}" for n in range(1, len(near) + 1)]
+    said = "\n".join(f"{name}: {row.text}" for name, row in zip(names, near))
+    from src.services.projects import _said_then
+    words = _said_then(db, [decision.source_batch]).get(decision.source_batch)        # a rule may say "the file"; the person's words say which
+    then = f'The person said: "{words}"\n' if words else ""
+    answer = llm(f"{CHANGED}{then}Settled: {decision.decision}\n\nEarlier sentences:\n{said}", 100 + 90 * len(near), schema=_changed_schema(names)) if llm else None
+    if not isinstance(answer, dict) or not isinstance(answer.get("answers"), list):
+        logger.warning("facts_not_compared", decision=str(decision.id), near=len(near), fallback="none marked")
+        return {"status": "not_read", "changed": []}
+    so = {a.get("id"): a.get("so") for a in answer["answers"] if isinstance(a, dict)}
+    changed = [row.id for name, row in zip(names, near) if so.get(name) == "changed"]
+    if changed:
+        db.execute(text("UPDATE codex_facts SET changed_by = :by WHERE id = ANY(:ids)"), {"by": decision.id, "ids": changed})
+        db.commit()
+    logger.info("facts_compared_with_decision", decision=str(decision.id), compared=len(near), changed=[str(i) for i in changed])
+    return {"status": "compared", "changed": [str(i) for i in changed]}
+
+
+def _changed_schema(names) -> dict:
+    one = {"type": "object", "additionalProperties": False, "required": ["id", "then", "now", "so"], "properties": {
+        "id": {"type": "string", "enum": names}, "then": {"type": "string"}, "now": {"type": "string"}, "so": {"type": "string", "enum": ["changed", "same", "other"]}}}
+    return {"type": "object", "additionalProperties": False, "required": ["answers"],
+            "properties": {"answers": {"type": "array", "minItems": len(names), "maxItems": len(names), "items": one}}}
+
+
+def changed_since(db, facts) -> dict:
+    """{fact id: the decision that now holds instead}, for those of *facts* a decision changed. A decision that was itself replaced gives way to the one in its
+    place; one that was withdrawn no longer counts."""
+    out = {}
+    for fact in facts:
+        row, seen = db.get(Decision, fact.changed_by) if fact.changed_by else None, set()
+        while row is not None and row.valid_until is not None and row.id not in seen:
+            seen.add(row.id)
+            row = db.get(Decision, row.superseded_by) if row.superseded_by else None
+        if row is not None and row.valid_until is None:
+            out[fact.id] = row
+    return out
 
 
 def reconcile_and_insert(db, pid, extracted: dict, embedding, source_batch=None, origin: str = "", ask_many=None, when=None) -> dict:

@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from src.memory.models import Conversation, Decision, EpisodicMemory, Project, ReviewQueue
+from src.memory.models import CodexFact, CodexFactSource, Conversation, Decision, EpisodicMemory, Project, ReviewQueue
 from src.services import projects, review
 from src.workers import decision_extractor as it
 
@@ -126,3 +126,68 @@ def test_a_rule_stands_under_the_words_it_came_from(shop):
     lines = projects.chat_rules(db, pid).splitlines()
     assert lines[1] == "- Cakes end in 99." and lines[2].startswith('- When the person said "accountant again, her excel')
     assert lines[2].endswith(' …": Prices use a comma. The file uses semicolons.') and len(lines) == 3 and len(lines[2]) < 260
+
+
+def heard(db, pid, words, vector, days, speaker="user", modality="asserted", project=True, batch=None):
+    """A fact with one source, said in a chat of the project (or of none)."""
+    chat = Conversation(id=uuid.uuid4(), project_id=pid if project else None)
+    fact = CodexFact(id=uuid.uuid4(), text=words, text_sha256=uuid.uuid4().hex, speaker=speaker, modality=modality, embedding=vector,
+                     mentioned_at=NOW + timedelta(days=days), valid_from=NOW + timedelta(days=days))
+    db.add_all([chat, fact])
+    db.flush()
+    db.add(CodexFactSource(fact_id=fact.id, source_batch=batch or uuid.uuid4(), window_sha256="x", conversation_id=chat.id, window={}, quote=words,
+                           recorded_at=fact.mentioned_at, verification={}))
+    db.commit()
+    return fact.id
+
+
+def test_an_older_fact_shows_what_was_settled_since_whoever_said_it(shop):
+    db, pid = shop
+    tabs, script = heard(db, pid, "She wants tabs.", towards(), 0), heard(db, pid, "The script writes tabs.", towards(0.1), 1, speaker="assistant")
+    excel = heard(db, pid, "Her Excel is German.", towards(0.2), 1)
+    for left_out in (dict(days=9), dict(days=0, modality="suggested"), dict(days=0, project=False)):        # said later; nobody goes by it; another chat
+        heard(db, pid, "Tabs again.", towards(), **left_out)
+    semicolons = add(db, pid, "The file uses semicolons.", towards(), days=5)["id"]
+    asked = []
+
+    def model(prompt, _tokens, schema):
+        asked.extend(line for line in prompt.split("Earlier sentences:\n")[1].split("\n"))
+        return {"answers": [{"id": f"E{n}", "then": "", "now": "", "so": so} for n, so in enumerate(("changed", "changed", "other"), 1)]}
+    assert it.mark_changed_facts(db, semicolons, model)["changed"] == [str(tabs), str(script)]
+    assert asked == ["E1: She wants tabs.", "E2: The script writes tabs.", "E3: Her Excel is German."]
+
+    line = add(db, pid, "The shopping list is one line.", towards(0.0, 2.0), days=6)["id"]
+    asked.clear()
+    it.mark_changed_facts(db, line, lambda *a, **k: model(*a, **k) and {"answers": []})
+    assert asked == ["E1: Her Excel is German."]                                                             # the others have their answer
+
+    def shown():
+        db.expire_all()
+        return {f: d.decision for f, d in it.changed_since(db, [db.get(CodexFact, i) for i in (tabs, script, excel)]).items()}
+    assert shown() == {tabs: "The file uses semicolons.", script: "The file uses semicolons."}
+    assert all(db.get(CodexFact, i).valid_until is None for i in (tabs, script))                             # still what was said
+    add(db, pid, "The file uses commas.", towards(0.4), [AGAINST], days=7)
+    assert shown() == {tabs: "The file uses commas.", script: "The file uses commas."}                       # the one that holds now
+    db.query(Decision).filter_by(decision="The file uses commas.").one().valid_until = NOW + timedelta(days=8)
+    db.commit()
+    assert shown() == {}                                                                                     # withdrawn: nothing in its place
+    assert it.mark_changed_facts(db, semicolons, lambda *_a, **_k: pytest.fail("asked about a decision no longer in force"))["status"] == "noop"
+
+
+def test_without_an_answer_no_fact_is_marked(shop):
+    db, pid = shop
+    tabs = heard(db, pid, "She wants tabs.", towards(), 0)
+    rule_id = add(db, pid, "The file uses semicolons.", towards(), days=5)["id"]
+    assert it.mark_changed_facts(db, rule_id, lambda *_a, **_k: None) == {"status": "not_read", "changed": []}
+    db.expire_all()
+    assert db.get(CodexFact, tabs).changed_by is None
+
+
+def test_the_note_stands_beside_the_fact():
+    from types import SimpleNamespace as Row
+    from src.retrieval.orchestrator import HybridRetrievalOrchestrator
+    fact = Row(text="She wants tabs.", speaker="user", modality="asserted", mentioned_at=NOW, valid_until=None)
+    show = lambda **more: HybridRetrievalOrchestrator._render_fact(None, fact, current=True, **more)          # noqa: E731
+    assert show() == "[Fact; user, asserted; 2026-05-01; current] She wants tabs."
+    settled = Row(decision="The file uses semicolons.", valid_from=NOW + timedelta(days=5))
+    assert show(settled=settled) == "[Fact; user, asserted; 2026-05-01; changed 2026-05-06] She wants tabs. (since then settled instead: The file uses semicolons.)"

@@ -418,6 +418,8 @@ class CodexFact(Base):
     valid_from = Column(DateTime(timezone=True), nullable=False)
     valid_until = Column(DateTime(timezone=True), nullable=True)
     superseded_by = Column(UUID(as_uuid=True), ForeignKey("codex_facts.id"), nullable=True)
+    # A decision of the project that has since changed what this says. The fact stays: it is still what was said then.
+    changed_by = Column(UUID(as_uuid=True), ForeignKey("decisions.id", ondelete="SET NULL", name="codex_facts_changed_by_fkey"), nullable=True, index=True)
     flags = Column(JSONB, nullable=False, default=list)  # post-rule flags, e.g. object_cut
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
