@@ -2,6 +2,8 @@
 FROM python:3.11-slim
 COPY --from=ghcr.io/astral-sh/uv:0.9 /uv /usr/local/bin/uv
 WORKDIR /ice
+# git: which files belong to a project of code, and what changed. The folders are lent to ICE read-only (`ice code add`) and may belong to another user
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends git && rm -rf /var/lib/apt/lists/* && git config --system safe.directory "*"
 ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 PYTHONUNBUFFERED=1 PATH=/ice/.venv/bin:$PATH
 # the packages first: an update of ICE's code alone does not fetch them again
 COPY pyproject.toml uv.lock ./

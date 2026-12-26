@@ -46,9 +46,10 @@ _freshen_cache: dict = {}
 
 def _git(root, *args, strip: bool = True):
     """Run git in *root*; None on any failure (callers treat git errors as
-    'skip this step', never crash the reconcile)."""
+    'skip this step', never crash the reconcile). It only reads: the setting by which
+    a repository can have a program of its own started for that is off."""
     try:
-        proc = subprocess.run(["git", *args], cwd=str(root),
+        proc = subprocess.run(["git", "-c", "core.fsmonitor=false", *args], cwd=str(root),
                               capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as exc:
         logger.warning("git_call_failed", args=args, error=str(exc))

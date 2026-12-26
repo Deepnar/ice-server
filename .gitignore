@@ -161,3 +161,4 @@ data/labeled/*
 
 # the database, in one step
 !alembic/baseline.sql
+compose.override.yml

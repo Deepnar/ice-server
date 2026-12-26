@@ -2,7 +2,7 @@
 # The ice command: start, stop, look after and move this computer's ICE.
 set -euo pipefail
 HOME_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
-cd "$HOME_DIR"
+FROM="$PWD"; cd "$HOME_DIR"
 [ -f .env ] || { echo "ICE is not set up here yet. Run: $HOME_DIR/install.sh" >&2; exit 1; }
 value() { sed -n "s/^$1=//p" .env | tail -1; }
 PORT="$(value ICE_PORT)"; URL="http://localhost:${PORT:-8000}"
@@ -121,6 +121,46 @@ disconnect() {
   [ -n "$keep" ] || rm -rf "$(skill_at codex)"
 }
 
+CODE=compose.override.yml; MADE="# Made by 'ice code': folders of code ICE may read, never change."
+code_folders() { [ ! -f "$CODE" ] || sed -n 's/^ *# folder: //p' "$CODE"; }
+code_write() {  # the folders, one a line, on standard input
+  local folder quoted folders; folders="$(sort -u | sed '/^$/d')"
+  if [ -z "$folders" ]; then rm -f "$CODE"; return; fi
+  { printf '%s\nservices:\n  ice:\n    volumes:\n' "$MADE"
+    while IFS= read -r folder; do
+      quoted="$(sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/$$/g' <<<"$folder")"
+      printf '      # folder: %s\n      - {type: bind, source: "%s", target: "%s", read_only: true}\n' "$folder" "$quoted" "$quoted"
+    done <<<"$folders"; } > "$CODE.part" && mv "$CODE.part" "$CODE"
+}
+code() {
+  local what="${1:-list}" folder said
+  if [ -f "$CODE" ] && ! grep -qxF "$MADE" "$CODE"; then
+    echo "$PWD/$CODE is your own, so it was not changed. To let ICE read a folder, add it there under services: ice: volumes: as  - /the/folder:/the/folder:ro" >&2; return 1
+  fi
+  case "$what" in
+    list) code_folders | grep . || echo "ICE reads no folder of code yet: ice code add FOLDER"; return ;;
+    add|remove) [ -n "${2:-}" ] || { echo "Which folder? ice code $what FOLDER" >&2; return 1; } ;;
+    *) echo "ice code add FOLDER | list | remove FOLDER" >&2; return 1 ;;
+  esac
+  folder="$(cd "$FROM" && cd -- "$2" 2>/dev/null && pwd -P)" || folder="${2%/}"
+  if [ "$what" = remove ]; then
+    code_folders | grep -qxF -- "$folder" || { echo "ICE does not read $folder. It reads:"; code_folders; return 1; }
+    { code_folders | grep -vxF -- "$folder" || true; } | code_write
+    compose up -d ice; ready; echo "ICE no longer reads $folder. What it remembers of the project stays."; return
+  fi
+  [ -d "$folder" ] || { echo "There is no folder $folder" >&2; return 1; }
+  case "$folder" in /|"$HOME") echo "Give the folder of one project, not $folder" >&2; return 1 ;; esac
+  { code_folders; echo "$folder"; } | code_write
+  compose up -d ice; ready
+  said="$(printf '{"name": "%s", "folder": "%s"}' "$(basename "$folder" | sed 's/\\/\\\\/g; s/"/\\"/g')" "$(sed 's/\\/\\\\/g; s/"/\\"/g' <<<"$folder")" |
+    curl -sS -X POST "$URL/projects" -H 'Content-Type: application/json' --data-binary @-)"
+  case "$said" in
+    *'"registered"'*) echo "ICE knows the code in $folder now and follows it. It can read the folder, never change it." ;;
+    *"already registered"*) echo "ICE can read $folder (never change it). A project of that name was there already." ;;
+    *) echo "ICE can read $folder, but the project could not be added: $said" >&2; return 1 ;;
+  esac
+}
+
 case "${1:-help}" in
   start) compose up -d; ready; echo "ICE is running: $URL" ;;
   stop) compose stop; echo "ICE is stopped. Its memories stay." ;;
@@ -133,6 +173,7 @@ case "${1:-help}" in
   update) update ;;
   connect) shift; connect "$@" ;;
   disconnect) shift; disconnect "$@" ;;
+  code) shift; code "$@" ;;
   models) shift; compose exec ice python -m src.services.providers "${@:-list}" ;;
   *) cat <<'H'
 ice start      start ICE                ice stop       stop it; memories stay
@@ -140,6 +181,7 @@ ice open       open the chat page       ice restart    start it again
 ice doctor     what is missing          ice logs       what it is doing (ice logs db: the database)
 ice backup     save every memory        ice restore F  bring a backup back
 ice models     models from other servers: ice models add openrouter | list | remove NAME
+ice code       let ICE read a folder of code: ice code add FOLDER | list | remove FOLDER
 ice connect    give Claude Code, Codex, OpenCode and Pi this memory (ice connect codex: only that one); ice disconnect
 ice update     back up, then get the newest version
 H
