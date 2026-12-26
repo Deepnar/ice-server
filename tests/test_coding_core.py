@@ -316,35 +316,27 @@ try:
     print("── checks 6+7: decisions bi-temporal + constraint-first + incident ──")
     calls = {"n": 0}
 
-    def stub_llm_factory(payload):
-        def _stub(prompt, max_tokens=200):
+    def stub_llm_factory(rules):
+        def _stub(prompt, max_tokens=200, schema=None):
             calls["n"] += 1
-            return payload
+            return {"outcome": "from now on" if rules else "nothing", "rules": rules}
         return _stub
 
-    de._embed = lambda text_content: V1
-    r0 = de.run_decision_extraction(
-        db, project_id=project_id, text_content="nothing interesting here",
-        llm=stub_llm_factory({}))
-    check("no cue ⇒ no LLM call (A6 stance)",
-          r0["status"] == "no_cue" and calls["n"] == 0)
+    def settle(said, rule, *files):
+        done = de.run_decision_extraction(db, project_id=project_id, text_content=said, llm=stub_llm_factory([{"rule": rule, "why": "", "files": list(files)}]))
+        return done["rules"][0]
 
-    r1 = de.run_decision_extraction(
-        db, project_id=project_id,
-        text_content="we decided to use postgres for storage",
-        llm=stub_llm_factory({
-            "decision": f"{MARK}: use postgres for storage",
-            "rationale": "relational fits", "alternatives_rejected": ["sqlite"],
-            "files_affected": ["minipkg/core.py"], "type": "decision"}))
+    de._embed = lambda text_content: V1
+    r0 = de.run_decision_extraction(db, project_id=project_id, text_content="nothing interesting here", llm=stub_llm_factory([]))
+    check("nothing settled: read, nothing kept", r0 == {"status": "read", "rules": []} and calls["n"] == 1)
+
+    r1 = settle("we decided to use postgres for storage", f"{MARK}: use postgres for storage", "minipkg/core.py")
     check("decision recorded from cue", r1["status"] == "recorded")
     de._embed = lambda text_content: V2   # near-identical → conflict path
-    r2 = de.run_decision_extraction(
-        db, project_id=project_id,
-        text_content="we decided to use sqlite for storage instead of postgres",
-        llm=stub_llm_factory({
-            "decision": f"{MARK}: use sqlite for storage",
-            "rationale": "simpler", "alternatives_rejected": ["postgres"],
-            "files_affected": ["minipkg/core.py"], "type": "decision"}))
+    from src.workers import fact_extractor
+    fact_extractor._ask_many = lambda earlier, newer: [
+        {"same_information": False, "both_can_be_true": False, "same_item": True} for _ in earlier]
+    r2 = settle("sqlite after all", f"{MARK}: use sqlite for storage", "minipkg/core.py")
     old_row = db.query(Decision).filter_by(id=uuid.UUID(r1["id"])).first()
     check("conflicting insert supersedes (valid_until + superseded_by)",
           r2["status"] == "superseded"
@@ -352,14 +344,8 @@ try:
           and str(old_row.superseded_by) == r2["id"])
 
     de._embed = lambda text_content: V3
-    r3 = de.run_decision_extraction(
-        db, project_id=project_id,
-        text_content=f"don't touch minipkg/config.py — {MARK} settings order matters",
-        llm=stub_llm_factory({
-            "decision": f"{MARK}: do not touch minipkg/config.py settings order",
-            "rationale": "load order is load-bearing",
-            "alternatives_rejected": [],
-            "files_affected": ["minipkg/config.py"], "type": "constraint"}))
+    r3 = de.reconcile_and_insert(db, project_id, {"decision": f"{MARK}: do not touch minipkg/config.py settings order", "rationale": "", "alternatives_rejected": [],
+                                                  "files_affected": ["minipkg/config.py"], "type": "constraint"}, V3)
     check("constraint row recorded", r3["status"] == "recorded")
     other_project = Project(name=f"{NAME}-other", slug=f"{SLUG}other",
                             roots=[])
@@ -392,17 +378,8 @@ try:
 
     de._embed = _orig_embed
     de._embed = lambda text_content: [0.0] * 1023 + [1.0]
-    r4 = de.run_decision_extraction(
-        db, project_id=project_id,
-        text_content="hit a KeyError traceback in util; fixed by guarding the "
-                     "dict access — root cause was a missing default",
-        llm=stub_llm_factory({
-            "decision": f"{MARK}: guard dict access in util (KeyError)",
-            "rationale": "missing default", "alternatives_rejected": [],
-            "files_affected": ["minipkg/util.py"], "type": "incident"}))
-    inc = db.query(Decision).filter_by(id=uuid.UUID(r4["id"])).first()
-    check("incident row from error→fixed arc",
-          r4["status"] == "recorded" and inc.decision_type == "incident")
+    r4 = settle("KeyError in util", f"{MARK}: guard dict access in util", "minipkg/util.py")
+    check("what a mistake taught is a rule like any other", r4["status"] == "recorded")
 
     # ── 8. E9 facts + hash gate ──────────────────────────────────────────
     print("── check 8: project facts + hash-gated re-derive ──")

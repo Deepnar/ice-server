@@ -204,12 +204,12 @@ class Settings(BaseSettings):
     # D11: a project-attached conversation almost always wants context —
     # pointers are cheap (bump, not force; B2 idiom).
     ltm_bump_coding: float = 0.7
-    # E8 (D7): new-decision vs active-decision embedding similarity gates.
-    # ≥ dedupe threshold + same type + same files ⇒ silent duplicate (skip);
-    # ≥ conflict threshold + overlapping files ⇒ auto-supersede (Tier 1);
-    # ≥ conflict threshold, no file overlap ⇒ review-queue proposal (Tier 2).
-    decision_conflict_threshold: float = 0.85
+    # A new decision against those in force in its project: this alike in meaning, the background model is asked whether both hold;
+    # and this alike, of the same kind and about the same files, it is the same one.
+    decision_conflict_threshold: float = 0.6
     decision_duplicate_threshold: float = 0.95
+    # What was decided in a project goes with every message in it, nearest in meaning first, up to this many tokens.
+    project_rules_tokens: int = 800
     # E11: pull-based working-tree freshness on code-graph reads. The kill
     # switch restores commit-fresh behavior; the min interval bounds git-status
     # frequency under a burst of agent reads (at most one check per window).

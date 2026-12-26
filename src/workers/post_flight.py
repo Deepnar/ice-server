@@ -372,10 +372,7 @@ def evaluate_turn(batch_id: str, prompt: str, response: str,
                     log.warning("post_flight_stage_failed", stage=stage_name,
                                 error_type=type(exc).__name__)
                     failures.append(exc)
-            # E8: project-attached turns also run cue-gated decision
-            # extraction — a direct call in this gpu job (C7 chain style);
-            # the cue check inside is deterministic, so no-cue turns cost
-            # nothing (A6: no cue, no LLM).
+            # E8: in a chat of a project, one more call reads what the exchange settled for the project.
             project_id = db.execute(
                 text("SELECT project_id FROM conversations WHERE id = :cid"),
                 {"cid": turn.conversation_id}).scalar()
@@ -384,7 +381,7 @@ def evaluate_turn(batch_id: str, prompt: str, response: str,
                 run_decision_extraction(db, project_id=project_id,
                                         text_content=turn.raw_text,
                                         source_batch=turn.batch_id,
-                                        origin="turn")
+                                        origin="turn", when=turn.timestamp)
             if failures:
                 raise failures[0]
 

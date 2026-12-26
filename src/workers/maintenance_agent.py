@@ -458,7 +458,7 @@ def detect_all(db, *, receipts=None) -> list:
 _USE_DEFAULT = object()
 
 
-def make_llm_decider():
+def make_llm_decider(system: Optional[str] = "You output exactly one JSON object and nothing else."):
     """One bounded JSON completion on the background model: temperature 0,
     JSON response format, short output. Returns a dict or None (None and any
     error read as 'unsure' — the agent never acts on garbage)."""
@@ -475,9 +475,7 @@ def make_llm_decider():
         try:
             resp = client.chat.completions.create(
                 model=get_bg_model_name(),
-                messages=[{"role": "system",
-                           "content": "You output exactly one JSON object and nothing else."},
-                          {"role": "user", "content": prompt}],
+                messages=([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}],
                 temperature=0.0, max_tokens=max_tokens,
                 # `{"type": "json_object"}` used to be here and it did NOTHING:
                 # measured 2026-08-04, it scored 0/8 for conformance, exactly as

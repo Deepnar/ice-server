@@ -145,26 +145,29 @@ def _extracted(files):
 
 
 @pytest.mark.parametrize("answer,status", [
-    ({"same_information": False, "both_can_be_true": False}, "superseded"),
-    ({"same_information": False, "both_can_be_true": True}, "both_stand"),
+    ({"same_information": False, "both_can_be_true": False, "same_item": True}, "superseded"),
+    ({"same_information": False, "both_can_be_true": True, "same_item": True}, "both_stand"),
     (RuntimeError("model down"), "both_stand"),
 ])
 def test_tier2_decision_is_decided_not_queued(db, answer, status):
     project, old, vec = _project_with_decision(db, ["a.py"])
 
     def ask(earlier, newer):
-        assert earlier == old.decision and newer.endswith("use postgres for storage")
+        assert earlier == [old.decision] and newer.endswith("use postgres for storage")
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        return [answer]
 
     try:
         out = decision_extractor.reconcile_and_insert(db, project.id, _extracted(["b.py"]),
-                                                      vec, ask=ask)
+                                                      vec, ask_many=ask)
         assert out["status"] == status
         row = db.query(ReviewQueue).filter(
-            ReviewQueue.item_content["old_id"].astext == str(old.id)).one()
+            ReviewQueue.item_content["old_id"].astext == str(old.id)).one_or_none()
         db.expire_all()
+        if row is None:                      # both hold, and the model said so: nothing to look back at
+            assert status == "both_stand" and isinstance(answer, dict) and old.valid_until is None
+            return
         if status == "superseded":
             assert row.status == "applied" and old.superseded_by == uuid.UUID(out["id"])
             review.undo(db, str(row.id))

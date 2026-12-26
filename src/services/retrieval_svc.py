@@ -180,6 +180,10 @@ def context_for(db: Session, task_text: str, scope: Optional[dict] = None,
     # do-not-touch rule outranks every retrieved fragment by construction.
     constraint_frags = constraints_for_task(
         db, task_text, project_id=(scope or {}).get("project_id"))
+    if (scope or {}).get("project_id"):                       # then what was decided there, nearest to the task first
+        from src.services.projects import settled_words
+        if words := settled_words(db, scope["project_id"], prompt_embedding):
+            constraint_frags.append({"text": words, "source_type": "decision", "score": 9.0, "token_count": count_tokens(words), "source_batch_id": None, "conversation_id": None})
     logger.info("context_for", query_words=len(task_text.split()),
                 fragments=len(fragments), constraints=len(constraint_frags),
                 timescope=tscope.mode)

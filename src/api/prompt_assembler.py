@@ -434,7 +434,7 @@ def assemble_prompt(
                 rendered_text_sha256=hashlib.sha256(content.encode()).hexdigest())
 
     if constraints_text:
-        append_system("constraints", "\n\n=== PROJECT CONSTRAINTS ===\n" + constraints_text)
+        append_system("constraints", "\n\n=== WHAT HOLDS IN THIS PROJECT ===\n" + constraints_text)
 
     # C9 (D6): three slot tiers under one PERSISTENT CONTEXT header, in
     # order global → project → conversation. Project slots render only for

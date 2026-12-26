@@ -6,6 +6,7 @@ REST router, MCP tools, and future F-track UI are thin adapters over these.
 import re
 import stat
 import subprocess
+import textwrap
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,7 +17,8 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from src.api.config import settings
-from src.memory.models import Conversation, Decision, Project, ProjectState, ProjectTask
+from src.memory.models import Conversation, Decision, EpisodicMemory, Project, ProjectState, ProjectTask
+from src.memory.tokens import count as count_tokens
 from src.services.errors import NotFoundError, ValidationError
 
 logger = structlog.get_logger("ice.services.projects")
@@ -500,7 +502,7 @@ def render_session_start(data: dict, *, include_constraints=True) -> str:
         lines += [f"- [{t['status']}] {t['title']}"
                   + (f" (idle {t['days_idle']}d)" if t.get("days_idle") else "")
                   for t in data["tasks"]]
-    if data.get("decisions"):
+    if include_constraints and data.get("decisions"):
         lines.append("Recent decisions:")
         lines += [f"- {d['decision']}"
                   + (f" (since {d['since']})" if d.get("since") else "")
@@ -514,6 +516,49 @@ def chat_session_start(db: Session, project_id, *, include_constraints=True) -> 
     if project is None:
         return None
     return render_session_start(session_start_data(db, project), include_constraints=include_constraints)
+
+
+def _said_then(db: Session, batches) -> dict:
+    """How the person's message began, for each exchange something was settled in: {batch_id: words}."""
+    from src.memory.source import source_units
+    found = {}
+    for turn in db.query(EpisodicMemory).filter(EpisodicMemory.batch_id.in_([b for b in batches if b]), EpisodicMemory.is_private.is_(False)):
+        units = source_units(turn)
+        said = next((unit.text for unit in units if unit.role == "user"), "")
+        if not said and turn.raw_text.startswith("User: ") and all(unit.role == "unknown" for unit in units):       # kept before the parts were marked
+            said = turn.raw_text[len("User: "):].partition("\n\nAssistant:")[0]
+        if said.strip():
+            found[turn.batch_id] = textwrap.shorten(said, 160, placeholder=" …")
+    return found
+
+
+def settled(db: Session, project_id, near=None) -> list[tuple[Optional[str], list[Decision]]]:
+    """What was decided in a project and holds, nearest in meaning to *near* (a message's embedding) first, as far as `project_rules_tokens` reach: what was
+    settled in one exchange together, under the beginning of what the person said then. A rule read out of an exchange may say "the file" without saying
+    which; the person's own words do. Its limits are not among them: those go with every message whatever it is about (`chat_constraints`)."""
+    rows = db.query(Decision).filter(Decision.project_id == uuid.UUID(str(project_id)), Decision.decision_type != "constraint", Decision.valid_until.is_(None))
+    order = [Decision.embedding.cosine_distance(near).nulls_last()] if near is not None else []
+    rows = rows.order_by(*order, Decision.valid_from.desc()).limit(100).all()
+    said, groups, used = _said_then(db, {row.source_batch for row in rows}), {}, 0
+    for row in rows:
+        words = said.get(row.source_batch)
+        key = row.source_batch if words else row.id
+        used += count_tokens(row.decision) + 2 + (count_tokens(words) + 4 if words and key not in groups else 0)
+        if used > settings.project_rules_tokens:
+            break
+        groups.setdefault(key, (words, []))[1].append(row)
+    return list(groups.values())
+
+
+def settled_words(db: Session, project_id, near=None) -> str:
+    """`settled` as a model reads it; empty when nothing was."""
+    lines = [f"- When the person said \"{said}\": " + " ".join(row.decision for row in rows) if said else f"- {rows[0].decision}" for said, rows in settled(db, project_id, near)]
+    return "Decided earlier in this project:\n" + "\n".join(lines) if lines else ""
+
+
+def chat_rules(db: Session, project_id, near=None) -> str:
+    """What holds in the project, for one message: its limits, then what was decided, nearest to the message first."""
+    return "\n\n".join(filter(None, [chat_constraints(db, project_id), settled_words(db, project_id, near)]))
 
 
 def chat_constraints(db: Session, project_id) -> str:

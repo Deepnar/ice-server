@@ -1,36 +1,15 @@
-"""E8 — bounded, constraint-aware decision extraction (spec D7).
+"""What was settled in a project, taken from what is said in it and from its commit messages (E8).
 
-A6 stance throughout: deterministic cues gate everything — **no cue, no LLM
-call** (an always-on pass would burn the bg model on every coding turn and
-hallucinate rationale). Cue kinds map to ``decision_type``:
+One call on the background model reads an exchange and says first what kind it was: nothing settled, one change, or something that holds from now on. Only
+the last gives rules. No word or phrase decides whether an exchange is read: a list of them ("we decided", "going with") found none of nine rules in twenty
+exchanges of a coding project, this finds them (R3 2.3).
 
-  constraint — "don't touch" / "must stay" family (the do-not-touch payoff:
-               ice_context surfaces these FIRST when a task mentions their
-               files);
-  incident   — an error→fixed arc (both halves required);
-  decision   — decision verbs / "instead of" / "rather than".
+A new rule is compared with the ones in force that are nearest in meaning, in one more call: the same thing again is not kept twice; one that cannot hold
+beside it is replaced, journaled, and `review.undo` brings it back. When that call fails both stand, and the log says so. What was said earlier never
+replaces what was said later, in whatever order they are read.
 
-One bounded JSON completion (temperature 0) extracts
-``{decision, rationale, alternatives_rejected[], files_affected[], type}``.
-Dedupe/supersession against ACTIVE decisions of the same project by embedding
-similarity (D1-tier rules, thresholds in settings):
-
-  ≥ duplicate_threshold + same type + same files  → silent skip;
-  ≥ conflict_threshold + overlapping files        → auto-supersede (Tier 1 —
-      old row gets valid_until + superseded_by; supersession is first-class,
-      no event journal);
-  ≥ conflict_threshold, no file overlap           → new row, then one
-      background call in CODEX_V4 D6's framing ("can both be true now?")
-      decides it (Tier 2, G77 — no human wall): replaced ⇒ supersede as in
-      Tier 1; otherwise both stand. Either way an audit row
-      (item_type='decision_supersession', status applied | resolved);
-      `review.undo` reverses an applied supersession.
-
-Runs in the gpu-lane ``decision_extract`` runtime job (commit messages, via
-the reconciler) and as a direct call inside the post_flight chain for
-project-attached turns.
+Runs after each exchange of a chat in a project (post_flight) and, for commit messages, as the runtime job `decision_extract` (reconciler).
 """
-import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -43,77 +22,37 @@ from src.memory.models import Decision, ReviewQueue
 logger = structlog.get_logger("ice.workers.decision_extractor")
 
 _USE_DEFAULT = object()
+MOST_READ = 12_000            # characters of one exchange: a final answer with its code and tables
+MOST_COMPARED = 5
 
-# ── Deterministic cues (D7; empirical deferral: widen from the
-#    decision_cue_fired log if real decisions visibly slip through) ─────────
-CONSTRAINT_CUES = (
-    "don't touch", "do not touch", "dont touch", "never change", "never touch",
-    "must stay", "must not change", "must never", "do not edit", "don't edit",
-    "keep it as is", "keep as is", "leave it alone", "hands off",
-    "do not modify", "don't modify", "never modify", "off limits",
-)
-DECISION_CUES = (
-    "decided to", "decided against", "we decided", "i decided", "decision:",
-    "going with", "we'll go with", "going to use", "chose ", "chosen ",
-    "opted for", "opted to", "settled on", "instead of", "rather than",
-    "switched to", "switching to", "will use", "we'll use", "let's use",
-    "standardize on", "standardise on",
-)
-_ERROR_CUES = ("error", "exception", "traceback", "failed", "failing",
-               "broken", "bug", "crash")
-_FIX_CUES = ("fixed", "resolved", "solved", "the fix", "turned out",
-             "root cause", "now works", "works now", "was because")
+PROMPT = '''Below is one exchange between a person and the assistant that works on their project, or the message of a commit. Find out whether it settled something that someone who works on this project later must know, because otherwise they would do it differently or wrongly.
+
+First say what was settled, in "outcome":
+- "nothing": a question was answered, something was explained or estimated, an idea came up that nobody agreed to, thanks, small talk
+- "one change": something was changed, fixed, renamed, moved or updated this once; whoever comes later sees it in the code and needs no rule
+- "from now on": how something is to be done, must look or must stay from now on was said or agreed; or a repair or a mistake showed something that is still true afterwards: what the people, programs, devices or data around it need, expect or do, so that whoever makes this or something like it again has to know it
+
+Then "rules", only for "from now on", otherwise empty: one entry for each thing, in one or two sentences that can be understood without the exchange, with its exact values, names and exceptions; never the same thing twice. What a mistake taught is written as the rule that prevents it. "why" is the reason if one is given, otherwise empty. "files" only those named.
+
+The exchange:
+'''
+_TEXT = {"type": "string"}
+SCHEMA = {"type": "object", "required": ["outcome", "rules"], "properties": {
+    "outcome": {"type": "string", "enum": ["nothing", "one change", "from now on"]},
+    "rules": {"type": "array", "items": {"type": "object", "required": ["rule", "why", "files"], "properties": {
+        "rule": _TEXT, "why": _TEXT, "files": {"type": "array", "items": _TEXT}}}}}}
 
 
-def decision_cue(text_content: str) -> Optional[str]:
-    """Which cue family fires, or None. Priority: constraint > incident >
-    decision (constraint wording often also contains decision verbs).
-    Code blocks are stripped — temporal words inside code are content."""
-    if not text_content:
+def _settled(llm, said: str) -> Optional[list[dict]]:
+    """The rules in *said*; None when the model gave no answer that can be used."""
+    parsed = llm(PROMPT + said[:MOST_READ], 700, schema=SCHEMA)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("rules"), list):
         return None
-    stripped = re.sub(r"```.*?```", " ", text_content, flags=re.S)
-    low = stripped.lower()
-    if any(cue in low for cue in CONSTRAINT_CUES):
-        return "constraint"
-    if any(c in low for c in _ERROR_CUES) and any(c in low for c in _FIX_CUES):
-        return "incident"
-    if any(cue in low for cue in DECISION_CUES):
-        return "decision"
-    return None
-
-
-def _extract_llm(llm, text_content: str, cue: str) -> Optional[dict]:
-    prompt = (
-        "Extract the single most important engineering decision, constraint, "
-        "or incident-learning from this text. Reply with ONE JSON object:\n"
-        '{"decision": "<one-sentence statement>", '
-        '"rationale": "<why, from the text; empty if not stated>", '
-        '"alternatives_rejected": ["<rejected option>", ...], '
-        '"files_affected": ["<file path mentioned>", ...], '
-        f'"type": "{cue}"}}\n'
-        "Rules: use ONLY what the text says — never invent rationale or "
-        "files; files_affected lists file/module paths actually named; "
-        'if there is no real decision in the text, reply {"decision": ""}.\n\n'
-        f"Text:\n{text_content[:2500]}"
-    )
-    parsed = llm(prompt, 300)
-    if not isinstance(parsed, dict):
-        return None
-    decision = str(parsed.get("decision", "")).strip()
-    if not decision:
-        return None
-    alts = parsed.get("alternatives_rejected")
-    files = parsed.get("files_affected")
-    dtype = str(parsed.get("type", cue)).strip().lower()
-    return {
-        "decision": decision[:500],
-        "rationale": str(parsed.get("rationale", "") or "").strip()[:1000],
-        "alternatives_rejected": [str(a)[:200] for a in alts[:6]]
-        if isinstance(alts, list) else [],
-        "files_affected": [str(f)[:300] for f in files[:10]]
-        if isinstance(files, list) else [],
-        "type": dtype if dtype in ("decision", "constraint", "incident") else cue,
-    }
+    if parsed.get("outcome") != "from now on":
+        return []
+    return [{"decision": rule[:500], "rationale": str(r.get("why") or "").strip()[:1000], "alternatives_rejected": [],
+             "files_affected": [str(f)[:300] for f in r.get("files") or []][:10], "type": "decision"}
+            for r in parsed["rules"] if isinstance(r, dict) and (rule := str(r.get("rule") or "").strip())]
 
 
 def _embed(decision_text: str):
@@ -123,141 +62,97 @@ def _embed(decision_text: str):
     return vec.tolist() if hasattr(vec, "tolist") else list(vec)
 
 
-def run_decision_extraction(db, project_id=None, text_content: str = "",
-                            source_batch=None, origin: str = "",
-                            llm=_USE_DEFAULT) -> dict:
-    """The job callable. *llm* defaults to the bg model's JSON decider
-    (maintenance_agent.make_llm_decider — same bounded contract); pass a stub
-    in tests, or None to no-op the LLM stage entirely."""
-    if not project_id or not text_content:
+def run_decision_extraction(db, project_id=None, text_content: str = "", source_batch=None, origin: str = "", when=None, llm=_USE_DEFAULT) -> dict:
+    """The job callable. *when*: when it was said. *llm* defaults to the background model; a stub in tests, or None to do nothing."""
+    if not project_id or not (text_content or "").strip():
         return {"status": "noop"}
-    cue = decision_cue(text_content)
-    if cue is None:
-        return {"status": "no_cue"}
-    logger.info("decision_cue_fired", cue=cue, origin=origin,
-                project_id=str(project_id))
     if llm is _USE_DEFAULT:
         from src.workers.maintenance_agent import make_llm_decider
-        llm = make_llm_decider()
+        # Without the usual sentence about JSON: the schema already forces the form, and with it the model saw 24 of 35 rules, without it 30, and 31
+        # with the wording above; entries where none was due 1, 5 and 4 of 27 (three sets of exchanges, 2026-12-26).
+        llm = make_llm_decider(system=None)
     if llm is None:
         return {"status": "no_llm"}
-    extracted = _extract_llm(llm, text_content, cue)
-    if extracted is None:
-        return {"status": "nothing_extracted", "cue": cue}
+    rules = _settled(llm, text_content)
+    if rules is None:
+        logger.warning("decisions_not_read", origin=origin, project_id=str(project_id), fallback="none kept from this text")
+        return {"status": "not_read"}
+    pid, when = uuid.UUID(str(project_id)), datetime.fromisoformat(when) if isinstance(when, str) else when
+    kept = [reconcile_and_insert(db, pid, rule, _embed(rule["decision"]), source_batch, origin=origin, when=when) for rule in rules]
+    return {"status": "read", "rules": kept}
 
-    pid = uuid.UUID(str(project_id))
-    embedding = _embed(extracted["decision"])
-    return reconcile_and_insert(db, pid, extracted, embedding, source_batch,
-                                origin=origin)
 
+def reconcile_and_insert(db, pid, extracted: dict, embedding, source_batch=None, origin: str = "", ask_many=None, when=None) -> dict:
+    """The ONLY way a decision row is written (G29): what was taken from a chat or a commit, and what a person or an agent enters by hand
+    (`projects.decision_add`).
 
-def reconcile_and_insert(db, pid, extracted: dict, embedding, source_batch=None,
-                         origin: str = "", ask=None) -> dict:
-    """E8's dedupe/supersession machinery — the ONLY way a decision row is
-    written. Shared by the automatic extractor above and the manual
-    `projects.decision_add` path.
-
-    G29 (2026-07-28): this block used to live inline in
-    run_decision_extraction, and `decision_add` called `_insert` directly
-    while its docstring claimed to reuse it — so every manual `/decision` or
-    MCP `decisions_add` wrote an unconditional duplicate active row. Anything
-    that inserts a Decision goes through here.
-
-    Returns one of: duplicate (nothing written) | superseded (Tier 1, or Tier 2
-    decided "replaced") | both_stand (Tier 2 decided compatible, or the call
-    failed) | recorded (no similar active decision). *ask* is D6's
-    two-question call (default `fact_extractor._ask`); tests inject it."""
+    Returns one of: duplicate (nothing written, `existing`) | superseded (it replaced `superseded`) | outdated (a later one says otherwise: kept as
+    history) | both_stand (`similar`) | recorded (nothing near it). *ask_many* is the facts' question for several earlier sentences at once
+    (`fact_extractor._ask_many`); tests inject it."""
     from src.api.config import settings
-
-    # Dedupe/supersession against ACTIVE decisions of this project.
-    sim_rows = db.execute(text("""
-        SELECT id, decision, decision_type, files_affected,
-               1 - (embedding <=> CAST(:emb AS vector)) AS sim
+    when = when or datetime.now(timezone.utc)
+    near = db.execute(text("""
+        SELECT id, decision, decision_type, files_affected, valid_from, 1 - (embedding <=> CAST(:emb AS vector)) AS sim
         FROM decisions
-        WHERE project_id = :pid AND valid_until IS NULL
-          AND embedding IS NOT NULL
-        ORDER BY sim DESC
-        LIMIT 5
-    """), {"emb": str(embedding), "pid": pid}).fetchall()
+        WHERE project_id = :pid AND valid_until IS NULL AND embedding IS NOT NULL AND 1 - (embedding <=> CAST(:emb AS vector)) >= :near
+        ORDER BY sim DESC LIMIT :most
+    """), {"emb": str(embedding), "pid": pid, "near": settings.decision_conflict_threshold, "most": MOST_COMPARED}).fetchall()
 
-    new_files = set(extracted["files_affected"])
-    for row in sim_rows:
-        if row.sim is None or row.sim < settings.decision_conflict_threshold:
-            break
-        old_files = set(row.files_affected or [])
-        same_files = old_files == new_files
-        overlap = bool(old_files & new_files) or (not old_files and not new_files)
-        if row.sim >= settings.decision_duplicate_threshold and \
-                row.decision_type == extracted["type"] and same_files:
-            logger.info("decision_duplicate_skipped", sim=round(row.sim, 3),
-                        existing=str(row.id))
+    for row in near:
+        if row.sim >= settings.decision_duplicate_threshold and row.decision_type == extracted["type"] and set(row.files_affected or []) == set(extracted["files_affected"]):
+            logger.info("decision_duplicate_skipped", sim=round(row.sim, 3), existing=str(row.id))
             return {"status": "duplicate", "existing": str(row.id)}
-        new_row = _insert(db, pid, extracted, embedding, source_batch)
-        if overlap:
-            # Tier 1: explicit supersession — bi-temporal close-out.
-            db.execute(text("""
-                UPDATE decisions SET valid_until = :now, superseded_by = :new
-                WHERE id = :old AND valid_until IS NULL
-            """), {"now": datetime.now(timezone.utc), "new": new_row.id,
-                   "old": row.id})
-            db.commit()
-            logger.info("decision_superseded", old=str(row.id),
-                        new=str(new_row.id), sim=round(row.sim, 3))
-            return {"status": "superseded", "id": str(new_row.id),
-                    "superseded": str(row.id)}
-        # Tier 2: similar but different files — G77: decided now, never queued.
-        return _decide_tier2(db, row, new_row, extracted, ask)
 
-    new_row = _insert(db, pid, extracted, embedding, source_batch)
+    answers, error = _compared(near, extracted["decision"], ask_many)
+    for row, answer in zip(near, answers):
+        # a limit the person gave is not dropped because a rule read from a chat says the same
+        if answer["same_information"] and (row.decision_type == extracted["type"] or extracted["type"] == "decision"):
+            logger.info("decision_duplicate_skipped", sim=round(row.sim, 3), existing=str(row.id), said_differently=True)
+            return {"status": "duplicate", "existing": str(row.id)}
+    against = [row for row, a in zip(near, answers) if not a["both_can_be_true"] and not a["same_information"] and a["same_item"]]
+
+    new = _insert(db, pid, extracted, embedding, source_batch, when)
+    later = max((row for row in against if row.valid_from and row.valid_from > when), key=lambda r: r.valid_from, default=None)
+    if later is not None:                                     # read late: the later word stands
+        new.valid_until, new.superseded_by = max(later.valid_from, when), later.id
+        db.commit()
+        logger.info("decision_read_late", id=str(new.id), replaced_already_by=str(later.id))
+        return {"status": "outdated", "id": str(new.id), "replaced_by": str(later.id)}
+    for row in against:
+        db.execute(text("UPDATE decisions SET valid_until = :now, superseded_by = :new WHERE id = :old AND valid_until IS NULL"), {"now": when, "new": new.id, "old": row.id})
+    for row, answer in zip(near, answers or [None] * len(near)):
+        replaced = row in against
+        if not replaced and answer is not None:
+            continue                                          # both hold: the usual case, nothing to look back at
+        db.add(ReviewQueue(item_type="decision_supersession", status="applied" if replaced else "resolved", item_content={
+            "new_id": str(new.id), "old_id": str(row.id), "old_decision": row.decision, "new_decision": extracted["decision"], "similarity": round(float(row.sim), 3),
+            "verdict": "superseded" if replaced else "both_stand", "answer": answer, "error": error, "undo": "review.undo(item_id)" if replaced else None}))
     db.commit()
-    logger.info("decision_recorded", id=str(new_row.id),
-                type=extracted["type"], origin=origin)
-    return {"status": "recorded", "id": str(new_row.id), "type": extracted["type"]}
+    logger.info("decision_recorded", id=str(new.id), type=extracted["type"], origin=origin, compared=len(near), replaced=[str(r.id) for r in against])
+    if against:
+        return {"status": "superseded", "id": str(new.id), "superseded": str(against[0].id), "all_superseded": [str(r.id) for r in against]}
+    if near:
+        return {"status": "both_stand", "id": str(new.id), "similar": str(near[0].id)}
+    return {"status": "recorded", "id": str(new.id), "type": extracted["type"]}
 
 
-def _decide_tier2(db, old, new_row, extracted: dict, ask) -> dict:
-    """G77 (maintainer, 2026-10-17): one background call in D6's framing. Only
-    "not the same information AND both cannot be true now" supersedes; a failed
-    call keeps both (TRAPS 99: unknown is never a replacement) and says so at
-    WARNING. D6 was qualified on codex facts (CODEX_V4 §5.2), never on coding
-    decisions — Z2 / the audit rows are where that gets measured."""
-    if ask is None:
-        from src.workers.fact_extractor import _ask as ask
-    answer, error = None, None
+def _compared(near, newer: str, ask_many) -> tuple[list, Optional[str]]:
+    """The model's answers for the decisions near the new one, and what went wrong if it gave none: then nothing is replaced (unknown is never a replacement)."""
+    if not near:
+        return [], None
+    if ask_many is None:
+        from src.workers.fact_extractor import _ask_many as ask_many
     try:
-        raw = ask(old.decision, extracted["decision"])
-        answer = {"same_information": bool(raw["same_information"]),
-                  "both_can_be_true": bool(raw["both_can_be_true"])}
-    except Exception as exc:                                   # noqa: BLE001
-        error = type(exc).__name__
-        logger.warning("decision_tier2_decide_failed", error=error, old=str(old.id),
-                       new=str(new_row.id), fallback="both_stand")
-    replaced = bool(answer) and not answer["same_information"] \
-        and not answer["both_can_be_true"]
-    if replaced:
-        db.execute(text("""
-            UPDATE decisions SET valid_until = :now, superseded_by = :new
-            WHERE id = :old AND valid_until IS NULL
-        """), {"now": datetime.now(timezone.utc), "new": new_row.id, "old": old.id})
-    db.add(ReviewQueue(
-        item_type="decision_supersession",
-        status="applied" if replaced else "resolved",
-        item_content={
-            "new_id": str(new_row.id), "old_id": str(old.id),
-            "old_decision": old.decision, "new_decision": extracted["decision"],
-            "similarity": round(float(old.sim), 3),
-            "verdict": "superseded" if replaced else "both_stand",
-            "answer": answer, "error": error, "method": "codex_v4_d6_two_questions",
-            "undo": "review.undo(item_id)" if replaced else None}))
-    db.commit()
-    logger.info("decision_tier2_decided", old=str(old.id), new=str(new_row.id),
-                verdict="superseded" if replaced else "both_stand")
-    if replaced:
-        return {"status": "superseded", "id": str(new_row.id), "superseded": str(old.id)}
-    return {"status": "both_stand", "id": str(new_row.id), "similar": str(old.id)}
+        answers = ask_many([row.decision for row in near], newer)
+        if len(answers) != len(near):
+            raise ValueError(f"{len(answers)} answers for {len(near)} decisions")
+        return [{k: bool(a[k]) for k in ("same_information", "both_can_be_true", "same_item")} for a in answers], None
+    except Exception as exc:                                  # noqa: BLE001
+        logger.warning("decisions_not_compared", error=type(exc).__name__, near=len(near), fallback="both_stand")
+        return [], type(exc).__name__
 
 
-def _insert(db, pid, extracted: dict, embedding, source_batch) -> Decision:
+def _insert(db, pid, extracted: dict, embedding, source_batch, when) -> Decision:
     row = Decision(
         project_id=pid,
         decision=extracted["decision"],
@@ -267,7 +162,7 @@ def _insert(db, pid, extracted: dict, embedding, source_batch) -> Decision:
         decision_type=extracted["type"],
         source_batch=uuid.UUID(str(source_batch)) if source_batch else None,
         embedding=embedding,
-        valid_from=datetime.now(timezone.utc),
+        valid_from=when,
     )
     db.add(row)
     db.flush()

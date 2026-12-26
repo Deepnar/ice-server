@@ -58,7 +58,8 @@ def test_the_list_an_app_shows(say):
     assert say.http.post("/commands", json={"chat_id": say.here, "text": "/etc/hosts"}).status_code == 400
 
 
-def test_a_project_its_tasks_and_decisions(say):
+def test_a_project_its_tasks_and_decisions(say, monkeypatch):
+    monkeypatch.setattr("src.workers.fact_extractor._ask_many", lambda earlier, newer: [dict(same_information=False, both_can_be_true=False, same_item=True) for _ in earlier])
     assert say("/tasks")["outcome"] == "refused"
     asked = say("/project Garden shed")
     assert asked["outcome"] == "asked" and "Garden shed" in asked["ask"]["question"] and say.http.get("/projects").json() == []

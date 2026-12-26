@@ -181,22 +181,20 @@ def reconcile_project(db, project_id=None, force_full: bool = False) -> dict:
             task.updated_at = datetime.now(timezone.utc)
             state.last_task_id = task.id
 
-    # E8 at reconcile: cue-gated decision extraction over commit messages —
-    # the LLM stage rides the gpu-lane decision_extract job, never this one.
-    from src.workers.decision_extractor import decision_cue
+    # E8 at reconcile: what the commit messages settled. The model reads them in the gpu-lane decision_extract job, never in this one.
     from src.workers.runtime import get_runtime
     runtime = get_runtime()
     queued_msgs = 0
     for commit in commits[:settings.reconcile_max_commits_scanned]:
         msg = _git(root, "log", "-1", "--format=%B", commit)
-        if not msg or decision_cue(msg) is None:
+        if not msg:
             continue
         if runtime is not None:
             runtime.enqueue("decision_extract", project_id=str(project.id),
-                            text_content=msg, origin=f"commit:{commit[:12]}")
+                            text_content=msg, origin=f"commit:{commit[:12]}", when=_git(root, "log", "-1", "--format=%cI", commit))
             queued_msgs += 1
         else:
-            logger.info("decision_cue_no_runtime", commit=commit[:12])
+            logger.info("commit_message_not_read", reason="no runtime", commit=commit[:12])
 
     state.last_reconciled_commit = head
     state.current_branch = branch
