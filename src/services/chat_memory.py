@@ -8,6 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from src.api.config import settings
+from src.memory.chat_ids import chat_uuid
 from src.memory.models import ContextCluster, Conversation, Project
 from src.services import scoping
 from src.services.errors import NotFoundError, ValidationError
@@ -27,7 +28,7 @@ def uses(conv: Conversation) -> str:
 
 def _ids(values, what: str) -> list[uuid.UUID]:
     try:
-        return list(dict.fromkeys(uuid.UUID(str(v)) for v in values))
+        return list(dict.fromkeys((chat_uuid if what == "chat" else uuid.UUID)(str(v)) for v in values))
     except ValueError as exc:
         raise ValidationError(f"not a {what} id") from exc
 

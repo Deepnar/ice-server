@@ -4,6 +4,7 @@ import uuid
 from sqlalchemy.orm import Session
 
 from src.memory.branches import versions
+from src.memory.chat_ids import chat_uuid
 from src.memory.models import CodexFact, ColdStorage, Conversation, EpisodicMemory, Feedback, ReviewQueue
 from src.services.errors import NotFoundError, ValidationError
 
@@ -54,7 +55,7 @@ def ratings(db: Session, message_ids) -> dict:
 
 def not_here(db: Session, chat_id: str, memory_id: str, undo: bool = False) -> dict:
     """Do not use this memory (a message or a fact) in this chat; other chats still may."""
-    chat, memory = _id(chat_id, "chat"), _id(memory_id, "memory")
+    chat, memory = chat_uuid(chat_id), _id(memory_id, "memory")
     if db.get(Conversation, chat) is None:
         raise NotFoundError("Chat not found")
     fact = db.get(CodexFact, memory) is not None
@@ -72,7 +73,7 @@ def listed(db: Session, chat_id: str = "") -> list:
     """What was said, newest first."""
     query = db.query(Feedback)
     if chat_id:
-        query = query.filter_by(conversation_id=_id(chat_id, "chat"))
+        query = query.filter_by(conversation_id=chat_uuid(chat_id))
     return [_out(row) for row in query.order_by(Feedback.created_at.desc()).limit(500)]
 
 

@@ -130,7 +130,7 @@ def test_refused(world):
     make(http, "Journeys", ids["trip"])
     put(http, ids["diary"], uses="private")
     for body, status in (({"name": " "}, 400), ({"name": "journeys"}, 400), ({"name": "x", "chats": [ids["diary"]]}, 400),
-                         ({"name": "x", "messages": [str(uuid.uuid4())]}, 404), ({"name": "x", "chats": ["no"]}, 400)):
+                         ({"name": "x", "messages": [str(uuid.uuid4())]}, 404), ({"name": "x", "chats": ["no"]}, 404)):
         assert http.post("/topics", json=body).status_code == status, body
     assert http.get(f"/topics/{uuid.uuid4()}").status_code == 404 and http.get("/topics").json()["total"] == 1
 

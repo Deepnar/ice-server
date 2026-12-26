@@ -6,6 +6,7 @@ from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
 from src.memory.branches import said_in, tree, versions
+from src.memory.chat_ids import chat_uuid
 from src.memory.models import ColdStorage, Conversation, DocumentLink, EpisodicMemory
 from src.memory.source import source_units
 from src.services import attachments
@@ -17,10 +18,7 @@ logger = structlog.get_logger("ice.services.chats")
 
 
 def _chat(db: Session, chat_id: str) -> Conversation:
-    try:
-        conv = db.query(Conversation).filter_by(id=uuid.UUID(str(chat_id)), kind="chat").first()
-    except ValueError as exc:
-        raise ValidationError("not a chat id") from exc
+    conv = db.query(Conversation).filter_by(id=chat_uuid(chat_id), kind="chat").first()
     if conv is None:
         raise NotFoundError("Chat not found")
     return conv

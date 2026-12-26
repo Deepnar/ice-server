@@ -10,6 +10,7 @@ from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
 from src.memory import facts as store
+from src.memory.chat_ids import chat_uuid
 from src.memory.models import (
     CodexEntity,
     CodexFact,
@@ -57,11 +58,7 @@ def list_facts(db: Session, search: str = "", chat_id: str = "", state: str = "c
         raise ValidationError(f"state is one of: {', '.join(STATES)}")
     query = db.query(CodexFact).filter(STATES[state], store.has_source())
     if chat_id:
-        try:
-            chat = uuid.UUID(str(chat_id))
-        except ValueError as exc:
-            raise ValidationError("not a chat id") from exc
-        query = query.filter(CodexFact.id.in_(db.query(CodexFactSource.fact_id).filter_by(conversation_id=chat)))
+        query = query.filter(CodexFact.id.in_(db.query(CodexFactSource.fact_id).filter_by(conversation_id=chat_uuid(chat_id))))
     if entity_id:
         try:
             entity = uuid.UUID(str(entity_id))

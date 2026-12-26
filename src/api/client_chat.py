@@ -18,6 +18,7 @@ from typing import Optional
 import structlog
 
 from src.memory import branches
+from src.memory.chat_ids import chat_uuid
 from src.memory.models import ChatKey, ColdStorage, Conversation, EpisodicMemory
 from src.memory.source import source_units
 from src.services import attachments, chats
@@ -75,10 +76,7 @@ def named(headers) -> Optional[uuid.UUID]:
     for name in ID_HEADERS:
         value = (headers.get(name) or "").strip()
         if value:
-            try:
-                return uuid.UUID(value)
-            except ValueError:
-                return uuid.uuid5(uuid.NAMESPACE_URL, f"ice-chat:{value}")
+            return chat_uuid(value)
     return None
 
 

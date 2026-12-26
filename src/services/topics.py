@@ -18,6 +18,7 @@ from sqlalchemy.dialects.postgresql import UUID, array, insert
 from sqlalchemy.orm import Session
 
 from src.memory import branches
+from src.memory.chat_ids import chat_uuid
 from src.memory.models import ContextCluster, Conversation, TopicPart, TopicSays
 from src.memory.source import source_units
 from src.services.errors import NotFoundError, ValidationError
@@ -37,7 +38,7 @@ MEMBERS = """
 
 def _ids(values, what: str = "topic") -> list[uuid.UUID]:
     try:
-        return list(dict.fromkeys(uuid.UUID(str(v)) for v in values))
+        return list(dict.fromkeys((chat_uuid if what == "chat" else uuid.UUID)(str(v)) for v in values))
     except ValueError as exc:
         raise ValidationError(f"not a {what} id") from exc
 

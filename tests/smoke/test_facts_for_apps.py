@@ -121,6 +121,21 @@ def test_what_cannot_be_done_is_said_plainly(app):
     db, http = app
     fact = learn(db, chat(db, "pets"), "The user's cat is called Biscuit.")
     assert http.get("/facts/nonsense").status_code == 400 and http.get(f"/facts/{uuid.uuid4()}").status_code == 404
-    assert http.get("/facts", params={"state": "maybe"}).status_code == 400 and http.get("/facts", params={"chat_id": "x"}).status_code == 400
+    assert http.get("/facts", params={"state": "maybe"}).status_code == 400 and http.get("/facts", params={"chat_id": "x"}).json()["total"] == 0
     for wrong in ("", "   ", "x" * 2001, "The user's cat is called Biscuit."):
         assert http.put(f"/facts/{fact}", json={"text": wrong}).status_code == 400
+
+
+def test_an_apps_own_chat_id_works_at_every_address(app):
+    from src.memory.chat_ids import chat_uuid
+    db, http = app
+    own = "thread_01/ab"
+    assert http.put("/chats/thread_01/memory", json={"uses": "this_chat"}).status_code == 200
+    assert db.get(Conversation, chat_uuid("thread_01")) is not None
+    assert http.get("/chats/thread_01/memory").json()["uses"] == "this_chat"
+    assert http.put("/chats/thread_01/title", json={"title": "Boats"}).status_code == 200 and http.get("/chats/thread_01").status_code == 200
+    assert http.get("/facts", params={"chat_id": "thread_01"}).status_code == 200 and http.get("/topics", params={"chat_id": "thread_01"}).status_code == 200
+    assert http.get("/chats/subjects", params={"chat_id": "thread_01"}).status_code == 200 and http.get("/chats/ratings", params={"chat_id": "thread_01"}).status_code == 200
+    assert http.get("/chats/another/memory").status_code == 404
+    from src.api.client_chat import named
+    assert named({"X-ICE-Conversation-ID": own}) == chat_uuid(own) and chat_uuid(str(chat_uuid(own))) == chat_uuid(own)

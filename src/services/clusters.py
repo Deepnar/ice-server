@@ -6,19 +6,16 @@ from typing import List
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from src.memory.chat_ids import chat_uuid
 from src.memory.models import ContextCluster, EpisodicClusterLink, EpisodicMemory
 from src.services.errors import NotFoundError
 
 
 def list_subjects(db: Session, search: str = "", chat_id: str = "", limit: int = 50, offset: int = 0) -> dict:
     """The subjects inside each chat, as ICE sorted them: a name, its chat, how many exchanges. Largest first. Across chats: topics.py."""
-    from src.services.errors import ValidationError
     params, where = {"limit": max(1, min(limit, 200)), "offset": max(0, offset)}, "NOT c.topic"
     if chat_id:
-        try:
-            params["chat"] = uuid.UUID(chat_id)
-        except ValueError as exc:
-            raise ValidationError("not a chat id") from exc
+        params["chat"] = chat_uuid(chat_id)
         where += " AND e.conversation_id = :chat"
     for n, word in enumerate(search.split()):
         where += f" AND strpos(lower(c.name), :w{n}) > 0"

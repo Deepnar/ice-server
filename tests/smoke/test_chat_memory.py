@@ -143,7 +143,7 @@ def test_nonsense_is_refused_and_changes_nothing(world):
     _, http, ids = world
     here = f"/chats/{ids['here']}/memory"
     before = http.get(here).json()
-    for body, code in (({"uses": "sometimes"}, 400), ({"uses": "project"}, 400), ({"project": "nowhere"}, 404), ({"chats": ["7"]}, 400),
+    for body, code in (({"uses": "sometimes"}, 400), ({"uses": "project"}, 400), ({"project": "nowhere"}, 404), ({"chats": ["7"]}, 404),
                        ({"chats": [str(uuid.uuid4())]}, 404), ({"subjects": [str(uuid.uuid4())]}, 404)):
         assert http.put(here, json=body).status_code == code, body
     assert http.get(here).json() == before
