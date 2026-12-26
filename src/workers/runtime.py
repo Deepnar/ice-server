@@ -84,6 +84,8 @@ JOBS: dict[str, JobSpec] = {
     "write_pending_pieces":    JobSpec("src.memory.pieces:run_pending_pieces", "gpu", needs_db=True),
     "cluster_assignment":      JobSpec("src.workers.clustering:run_cluster_assignment", "gpu", needs_db=True),
     "cluster_merge":           JobSpec("src.workers.clustering:run_cluster_merge", "gpu", needs_db=True),
+    "topics":                  JobSpec("src.workers.topics:run_topics", "gpu", needs_db=True),
+    "topic_fill":              JobSpec("src.workers.topics:fill", "gpu", needs_db=True),       # a topic the person has just made
     "decay_episodic":          JobSpec("src.workers.decay:apply_decay", "cpu", pass_cycles=True),
     "decay_codex":             JobSpec("src.workers.codex_decay:decay_fact_usage", "cpu", pass_cycles=True),
     "decay_procedural":        JobSpec("src.workers.procedural_decay:decay_procedural_patterns", "cpu", pass_cycles=True),
@@ -124,6 +126,7 @@ ABOUT = {
     "said_not_true": "Checking if you said something was not true",
     "chunk_pending_documents": "Cutting documents into passages", "write_pending_pieces": "Making exchanges searchable piece by piece",
     "cluster_assignment": "Sorting chats by subject", "cluster_merge": "Joining subjects that are the same",
+    "topics": "Sorting what was said into topics", "topic_fill": "Looking for what belongs in a new topic",
     "decay_episodic": "Keeping the strength of old exchanges", "decay_codex": "Keeping the strength of facts",
     "decay_procedural": "Keeping the strength of habits", "reflection": "Looking over what was learned",
     "batch_summarize": "Summarising older chats", "conversation_summary": "Summarising long chats",
@@ -133,7 +136,9 @@ ABOUT = {
     "ingest_document": "Reading a document", "ingest_folder": "Looking for new documents",
 }
 # Sent by the person, who is waiting for it: the chosen hours do not hold it back.
-ASKED_FOR = {"import_replay", "ingest_document", "facts_extract"}
+ASKED_FOR = {"import_replay", "ingest_document", "facts_extract", "topic_fill"}
+# Short, and the person looks at the empty place it fills: it does not wait for quiet minutes either, only for an answer being written.
+AT_ONCE = {"topic_fill"}
 
 # Ledger pseudo-job recording the last session-end burst (§2.3).
 BURST_STAMP = "session_end_burst"
@@ -253,6 +258,7 @@ class MaintenanceRuntime:
         self._stopping = False
         self._run_now = False                 # a person pressed "run now": until the queue is empty
         self._generation_inflight = 0
+        self._written_here = 0
         self._preparing = 0
         self._last_activity: Optional[datetime] = None
         self._started_at: Optional[datetime] = None
@@ -317,12 +323,15 @@ class MaintenanceRuntime:
     def note_user_activity(self) -> None:
         self._last_activity = datetime.now(timezone.utc)
 
-    def generation_started(self) -> None:
+    def generation_started(self, here: bool = True) -> None:
+        """*here*: written by a model on this computer. For one online the graphics card is free, and background work may go on."""
         self._generation_inflight += 1
+        self._written_here += here
         self._last_activity = datetime.now(timezone.utc)
 
-    def generation_finished(self) -> None:
+    def generation_finished(self, here: bool = True) -> None:
         self._generation_inflight = max(0, self._generation_inflight - 1)
+        self._written_here = max(0, self._written_here - here)
         self._last_activity = datetime.now(timezone.utc)
 
     @property
@@ -341,8 +350,8 @@ class MaintenanceRuntime:
 
     @property
     def answering(self) -> bool:
-        """Someone waits for an answer: its memories are looked up, or it is being written."""
-        return self._preparing > 0 or self._generation_inflight > 0
+        """Someone waits for this graphics card: the memories for an answer are looked up, or a model here writes it."""
+        return self._preparing > 0 or self._written_here > 0
 
     @property
     def stands_aside(self) -> bool:
@@ -420,10 +429,10 @@ class MaintenanceRuntime:
         since = self._waiting_since.get(_job_key(name, kwargs))
         return since is not None and time.monotonic() - since > settings.background_longest_wait_seconds
 
-    def _gpu_ready(self, for_event: bool) -> bool:
+    def _gpu_ready(self, for_event: bool, at_once: bool = False) -> bool:
         if self.answering:
             return False
-        if self._run_now:
+        if self._run_now or at_once:
             return not is_gpu_busy()
         threshold = (settings.idle_burst_seconds if for_event
                      else settings.user_active_threshold_seconds)
@@ -460,6 +469,8 @@ class MaintenanceRuntime:
             depth = len(self._queue)
         if depth > self.QUEUE_DEPTH_WARN:
             logger.warning("maintenance_queue_depth", depth=depth)
+        if job_name in AT_ONCE and self._loop is not None:
+            self._pump_soon()
 
     def register_work_unit_handler(self, kind: str, handler: Callable) -> None:
         self._work_unit_handlers[kind] = handler
@@ -522,14 +533,18 @@ class MaintenanceRuntime:
             waiting = len(self._queue)
         if waiting:
             self._run_now = True
-            loop = self._loop or asyncio.get_running_loop()
-
-            def begin():
-                task = loop.create_task(self._pump())
-                self._tasks.add(task)
-                task.add_done_callback(self._tasks.discard)
-            loop.call_soon_threadsafe(begin)          # also asked for from a worker thread (a typed command)
+            self._pump_soon()
         return waiting
+
+    def _pump_soon(self) -> None:
+        """Look at the queue now, not at the next tick."""
+        loop = self._loop or asyncio.get_running_loop()
+
+        def begin():
+            task = loop.create_task(self._pump())
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+        loop.call_soon_threadsafe(begin)          # also asked for from a worker thread (a typed command)
 
     def status(self) -> dict:
         """What runs, what waits and why, and when each regular job ran and is next due."""
@@ -612,7 +627,7 @@ class MaintenanceRuntime:
         for name, kwargs, attempt in items:
             spec = self._jobs[name]
             if not self._allowed(name) or (
-                    spec.lane == "gpu" and not self._gpu_ready(for_event=True) and not self._waited_too_long(name, kwargs)):
+                    spec.lane == "gpu" and not self._gpu_ready(for_event=True, at_once=name in AT_ONCE) and not self._waited_too_long(name, kwargs)):
                 kept.append((name, kwargs, attempt))
                 continue
             self._spawn(name, kwargs, attempt, source="event")
@@ -668,7 +683,7 @@ class MaintenanceRuntime:
             async with lane:
                 overdue = source == "event" and self._waited_too_long(name, kwargs)
                 if not self._allowed(name) or (
-                        spec.lane == "gpu" and not overdue and not self._gpu_ready(for_event=source == "event")):
+                        spec.lane == "gpu" and not overdue and not self._gpu_ready(for_event=source == "event", at_once=name in AT_ONCE)):
                     # Dispatch can precede a long wait for the lane. The user
                     # may return meanwhile; this job has not started or failed.
                     with self._lock:
