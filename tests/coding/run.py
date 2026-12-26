@@ -20,6 +20,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 from tests.coding.sessions import BY_HAND, EARLIER
@@ -35,6 +36,10 @@ MODEL = os.environ.get("AGENT_MODEL", "gpt-oss:latest")
 def ice(method, path, body=None):
     request = urllib.request.Request(ICE + path, None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json"}, method=method)
     return json.load(urllib.request.urlopen(request, timeout=300))
+
+
+def chat(name: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"ice:coding-test:{name}"))
 
 
 def git(folder, *words):
@@ -55,11 +60,14 @@ def workplace(folder: Path) -> Path:
 
 
 def fill(folder: Path):
-    ice("POST", "/projects", {"name": "larder", "folder": str(workplace(folder))})
-    ice("POST", "/projects", {"name": "bakery"})
+    there = {p["name"] for p in ice("GET", "/projects")}
+    if "larder" not in there:
+        ice("POST", "/projects", {"name": "larder", "folder": str(workplace(folder))})
+    if "bakery" not in there:
+        ice("POST", "/projects", {"name": "bakery"})
     for n, (project, session, message, answer) in enumerate(EARLIER):
-        ice("PUT", f"/chats/{session}/memory", {"project": project})
-        ice("POST", "/memory/keep", {"conversation_id": session, "id": str(n), "message": message, "answer": answer, "model": "agent"})
+        ice("PUT", f"/chats/{chat(session)}/memory", {"project": project})
+        ice("POST", "/memory/keep", {"conversation_id": chat(session), "id": str(n), "message": message, "answer": answer, "model": "agent"})
     print(len(EARLIER), "exchanges kept")
 
 
@@ -80,9 +88,9 @@ def do(folder: Path, situation: str, task, time_no: int) -> dict:
     if situation == "file":
         (work / "AGENTS.md").write_text(BY_HAND)
     if situation == "given":
-        chat = f"{task.name}-{time_no}"
-        ice("PUT", f"/chats/{chat}/memory", {"project": "larder"})
-        memory = ice("POST", "/memory/recall", {"conversation_id": chat, "message": task.ask, "memory_tokens": int(os.environ.get("GIVEN_TOKENS", 2000))})
+        here = chat(f"{task.name}-{time_no}")
+        ice("PUT", f"/chats/{here}/memory", {"project": "larder"})
+        memory = ice("POST", "/memory/recall", {"conversation_id": here, "message": task.ask, "memory_tokens": int(os.environ.get("GIVEN_TOKENS", 2000))})
         text = memory.get("text") or ""
         given = len(text) // 4
         ask = f"{text}\n\n---\n\nThe task: {task.ask}"
