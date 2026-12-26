@@ -278,7 +278,7 @@ class HybridRetrievalOrchestrator:
             query = text(f"""
                 SELECT id, 1 - (embedding <=> :emb) AS sim, tags, name, description
                 FROM context_clusters
-                WHERE embedding IS NOT NULL
+                WHERE embedding IS NOT NULL AND NOT topic
                 {conv_filter}
                 ORDER BY sim DESC
                 LIMIT :limit
@@ -816,11 +816,13 @@ class HybridRetrievalOrchestrator:
         if not (scope and scope.get("cluster_ids")):
             return ""
         if scope.get("cluster_ids_explicit"):
-            # Picked by a person: those subjects and nothing else, not also whatever is still unsorted.
+            # Picked by a person: those, and this chat itself with what was named beside them (`cluster_own`); not also whatever is still unsorted.
+            table, dot, _ = (membership_column or id_column).rpartition(".")
+            own = f"{table}{dot}conversation_id = ANY(CAST(:cluster_own AS uuid[]))"
             if membership_column:
-                return f" AND {membership_column} && CAST(:cluster_ids AS uuid[])"
-            return (f" AND EXISTS (SELECT 1 FROM episodic_cluster_links l WHERE l.episodic_id = {id_column}"
-                    " AND l.cluster_id = ANY(:cluster_ids))")
+                return f" AND ({own} OR coalesce({membership_column} && CAST(:cluster_ids AS uuid[]), false))"
+            return (f" AND ({own} OR EXISTS (SELECT 1 FROM episodic_cluster_links l WHERE l.episodic_id = {id_column}"
+                    " AND l.cluster_id = ANY(:cluster_ids)))")
         if membership_column:
             return (f" AND {membership_column} IS NOT NULL AND "
                     f"(cardinality({membership_column}) = 0 OR "
@@ -838,6 +840,14 @@ class HybridRetrievalOrchestrator:
                     )
                 )
             """
+
+    @staticmethod
+    def _cluster_params(scope) -> dict:
+        """What `_cluster_filter` binds."""
+        if not (scope and scope.get("cluster_ids")):
+            return {}
+        return {"cluster_ids": [str(c) for c in scope["cluster_ids"]],
+                **({"cluster_own": [str(c) for c in scope.get("cluster_own") or []]} if scope.get("cluster_ids_explicit") else {})}
 
     def _exclusion_filters(self, scope, conv_column="conversation_id",
                            id_column="episodic_memory.id", *, membership_column=None, exchange_column=None):
@@ -985,8 +995,7 @@ class HybridRetrievalOrchestrator:
             **conv_params,
             **excl_params,
         }
-        if scope and scope.get("cluster_ids"):
-            params["cluster_ids"] = scope["cluster_ids"]
+        params.update(self._cluster_params(scope))
 
         try:
             rows = self.db.execute(query, params).fetchall()
@@ -1017,8 +1026,7 @@ class HybridRetrievalOrchestrator:
                 p = {"cand_limit": settings.retrieval_bm25_candidate_limit,
                      "prompt_text": prompt_text, "min_decay": min_decay,
                      **ts_params, **conv_params, **excl_params}
-                if scope and scope.get("cluster_ids"):
-                    p["cluster_ids"] = scope["cluster_ids"]
+                p.update(self._cluster_params(scope))
                 rows = self.db.execute(query2, p).fetchall()
                 return self._rows_to_fragments(rows, "episodic", prompt_text=search_prompt or classification.prompt, classification=classification)
             except Exception as err2:
@@ -1089,8 +1097,7 @@ class HybridRetrievalOrchestrator:
                                  if ts.mode == "evolution"
                                  else settings.retrieval_vector_candidate_limit),
                   **ts_params, **conv_params, **excl_params}
-        if scope and scope.get("cluster_ids"):
-            params["cluster_ids"] = scope["cluster_ids"]
+        params.update(self._cluster_params(scope))
 
         try:
             rows = self.db.execute(query, params).fetchall()
@@ -1172,8 +1179,7 @@ class HybridRetrievalOrchestrator:
                   "recency_boost": recency_boost, "recency_tau": rec_tau,
                   "ts_center": ts_center, **ts_params, **conv_params,
                   **excl_params}
-        if scope and scope.get("cluster_ids"):
-            params["cluster_ids"] = scope["cluster_ids"]
+        params.update(self._cluster_params(scope))
         try:
             rows = self.db.execute(query, params).fetchall()
         except Exception as err:
@@ -1481,8 +1487,7 @@ class HybridRetrievalOrchestrator:
         if self._denied_batch_ids:
             source_filters += " AND s.source_batch <> ALL(:denied)"
             params["denied"] = list(self._denied_batch_ids)
-        if scope and scope.get("cluster_ids"):
-            params["cluster_ids"] = scope["cluster_ids"]
+        params.update(self._cluster_params(scope))
         # A fact expired by /forget or deletion is never history: only a
         # REPLACED fact (superseded_by) is served from the past.
         if time_filter and ts.mode == "as_of":
@@ -1908,8 +1913,7 @@ class HybridRetrievalOrchestrator:
         # The active conversation identity has a separate SQL name; the scope
         # helper may bind :conv_id to a different, explicitly searched conversation.
         scope_params = {**source_params, **exclusion_params}
-        if scope and scope.get("cluster_ids"):
-            scope_params["cluster_ids"] = scope["cluster_ids"]
+        scope_params.update(self._cluster_params(scope))
         source_allowed = f"TRUE {source_scope} {source_exclusions} {source_clusters}"
         if scope and scope.get("batch_ids") is not None:
             source_allowed += " AND covered_source.batch_id = ANY(:summary_batch_ids)"
@@ -2201,8 +2205,7 @@ class HybridRetrievalOrchestrator:
         excl_filter, excl_params = self._exclusion_filters(scope, id_column=None, exchange_column="cold_storage.id",
                                                               membership_column="cluster_ids")
         excl_filter += self._cluster_filter(scope, membership_column="cluster_ids")
-        if scope and scope.get("cluster_ids"):
-            excl_params["cluster_ids"] = [str(c) for c in scope["cluster_ids"]]
+        excl_params.update(self._cluster_params(scope))
         if scope and scope.get("batch_ids") is not None:
             excl_filter += " AND batch_id = ANY(CAST(:cold_batches AS uuid[]))"
             excl_params["cold_batches"] = [str(b) for b in scope["batch_ids"]]
@@ -2919,8 +2922,7 @@ class HybridRetrievalOrchestrator:
                       "recency_boost": rec_boost, "recency_tau": rec_tau,
                       "ts_center": ts_center, **ts_params, **conv_params,
                       **excl_params}
-            if scope and scope.get("cluster_ids"):
-                params["cluster_ids"] = scope["cluster_ids"]
+            params.update(self._cluster_params(scope))
             rows = self.db.execute(query, params).fetchall()
             fragments = self._rows_to_fragments(rows, "episodic", prompt_text=classification.prompt, classification=classification)
         except Exception as err:

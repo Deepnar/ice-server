@@ -535,7 +535,7 @@ def assemble_prompt(
                 from src.memory.models import ContextCluster
                 clusters = (
                     db_session.query(ContextCluster)
-                    .filter(ContextCluster.id.in_(scope["cluster_ids"]))
+                    .filter(ContextCluster.id.in_(scope["cluster_ids"]), ContextCluster.joined_into.is_(None))
                     .all()
                 )
                 cluster_names = [c.name for c in clusters]

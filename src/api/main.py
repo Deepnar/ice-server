@@ -46,6 +46,7 @@ from src.api.pictures import blind, prepare_files, sees
 from src.api.routers import app as app_router
 from src.api.routers import chats, commands, facts, graph, memory_slots, projects, user_control
 from src.api.routers import providers as providers_router
+from src.api.routers import topics as topics_router
 from src.api.routers.adapter import service_errors
 from src.classifier.classifier import PyTorchClassifier
 from src.memory.branches import said_in
@@ -117,6 +118,7 @@ app.include_router(graph.router)
 app.include_router(memory_slots.router)
 app.include_router(projects.router)
 app.include_router(providers_router.router)
+app.include_router(topics_router.router)
 app.include_router(user_control.router)
 
 
@@ -506,10 +508,11 @@ async def _chat_turn(request, background_tasks, db, only_memory):
     with service_errors():
         files = await asyncio.to_thread(attachments.opened, asked.content)
 
-    look_in = body.get("look_in") or []            # chats the person named for this message
-    if look_in:
-        with service_errors():
-            look_in = await asyncio.to_thread(chat_memory.readable_chats, db, look_in if isinstance(look_in, list) else [look_in])
+    named = lambda value: value if isinstance(value, list) else [value] if value else []
+    look_in, topics = named(body.get("look_in")), named(body.get("topics"))      # chats and topics the person named for this message
+    with service_errors():
+        look_in = await asyncio.to_thread(chat_memory.readable_chats, db, look_in) if look_in else []
+        topics = await asyncio.to_thread(chat_memory.topics_named, db, topics) if topics else []
 
     # G26: conversation + scope must resolve BEFORE classification —
     # classify() reads conversation_id for its CL7 context prefix.
@@ -525,13 +528,13 @@ async def _chat_turn(request, background_tasks, db, only_memory):
     # there; "auto" resolves to an empty dict → retrieval searches globally,
     # private turns excluded by the legs' is_private = FALSE invariant.
     conv_row = await asyncio.to_thread(db.query(Conversation).filter_by(id=conversation_id).first)
-    scope = await asyncio.to_thread(resolve_retrieval_scope, db, conv_row, look_in)
+    scope = await asyncio.to_thread(resolve_retrieval_scope, db, conv_row, look_in, topics=topics)
     is_private_conversation = bool(conv_row and conv_row.memory_scope_type == "none")
     if (model_name == "ice-proxy" or "model" not in body) and settings.answer_model:
         model_name = settings.answer_model
     other = await asyncio.to_thread(providers.find, db, model_name)      # a model on another server, or None
     this_chat_only = is_private_conversation or (other is not None and not other.memories)
-    if this_chat_only and not is_private_conversation and not look_in:
+    if this_chat_only and not is_private_conversation and not (look_in or topics):
         scope = await asyncio.to_thread(resolve_retrieval_scope, db, conv_row, only_this_chat=True)
 
     # C11: deterministic slash commands — parsed AFTER conversation/scope
@@ -695,7 +698,7 @@ async def _chat_turn(request, background_tasks, db, only_memory):
         timescope_mode=tscope.mode,
         coding_scope=bool(scope.get("project_id")),
     )
-    if look_in:                                    # asked for by name: not the classifier's to refuse
+    if look_in or topics:                          # asked for by name: not the classifier's to refuse
         mem_decision.retrieve = True
     log.info("memory_decision", retrieve=mem_decision.retrieve, **mem_decision.breakdown)
     # ── Persistent memory + assembly run on EVERY turn ──
@@ -880,8 +883,9 @@ async def _chat_turn(request, background_tasks, db, only_memory):
         # generation_finished fires even on a client disconnect mid-stream.
         # No yield may separate setting this flag from the protected try:
         # a disconnect during the initial status events has no generation.
+        here = other is None or providers.where(other.url) == providers.HERE
         if core is not None and core.runtime is not None:
-            core.runtime.generation_started()
+            core.runtime.generation_started(here)
         _writing += local_ollama
         try:
             try:
@@ -986,7 +990,7 @@ async def _chat_turn(request, background_tasks, db, only_memory):
             _writing -= local_ollama
             stopping.finished(conversation_id, stop_asked)
             if core is not None and core.runtime is not None:
-                core.runtime.generation_finished()
+                core.runtime.generation_finished(here)
 
     # Enqueue post‑flight storage (via BackgroundTasks, which runs after response)
     background_tasks.add_task(
@@ -1015,6 +1019,7 @@ class ForMessage(BaseModel):
     memory_tokens: Optional[int] = Field(None, ge=500)  # at most this much, when it is another model
     deeper: Union[bool, list[str]] = False              # look wider than usual, with these further searches if any: for when the first memory did not hold it
     look_in: Optional[list[str]] = None                 # chats the person named for this message: only those, and this one, are searched
+    topics: Optional[list[str]] = None                  # topics named for it, the same way; with chats named too, what is in either
 
 
 class Finished(BaseModel):
@@ -1032,7 +1037,7 @@ class _Message:
 
     def __init__(self, asked: ForMessage):
         self.headers = {"X-ICE-Conversation-ID": asked.conversation_id}
-        self.body = {"model": asked.model or settings.answer_model or get_fallback_model(), "memory_tokens": asked.memory_tokens, "look_in": asked.look_in, "deeper": asked.deeper,
+        self.body = {"model": asked.model or settings.answer_model or get_fallback_model(), "memory_tokens": asked.memory_tokens, "look_in": asked.look_in, "topics": asked.topics, "deeper": asked.deeper,
                      "messages": [{"role": "user", "content": asked.message}]}
 
     async def json(self):

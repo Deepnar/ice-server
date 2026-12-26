@@ -36,6 +36,7 @@ from src.services import registry_svc, retrieval_svc
 from src.services import review as review_svc
 from src.paths import REPO_ROOT
 from src.services import scoping as scoping_svc
+from src.services import topics as topics_svc
 from src.services import slots as slots_svc
 
 logger = structlog.get_logger("ice.mcp")
@@ -317,12 +318,14 @@ def ice_control(action: str, conversation_id: Optional[str] = None,
                 data: Optional[dict] = None):
     """ICE control plane. action="scope_get"/"scope_set" → a conversation's
     memory scope (scope_set: conversation_id + memory_scope_type auto|all|project|
-    chat|none|manual [+ cluster_ids, + project slug to attach / "" to detach];
+    chat|none|manual [+ cluster_ids: topics or subjects to search only, + project slug to attach / "" to detach];
     C6 id sets go in data: "included_conversation_ids" — the extra
     conversations a *manual* conversation reads (manual means the user's own
     pick wins over ICE's automatic one); "excluded_conversation_ids" /
     "excluded_cluster_ids" — never retrieve these, in any mode, without
     deleting them. Each is None = leave unchanged, [] = clear);
+    "topics" ([data: search]) → what the person's chats have been about, across
+    all of them, with the ids cluster_ids takes;
     "review_list"/"review_approve"/"review_reject" → agent proposals;
     "review_undo" (item_id) reverses a background decision that applied itself
     (review_list status "applied" lists them);
@@ -367,6 +370,8 @@ def ice_control(action: str, conversation_id: Optional[str] = None,
                 included_conversation_ids=d.get("included_conversation_ids"),
                 excluded_conversation_ids=d.get("excluded_conversation_ids"),
                 excluded_cluster_ids=d.get("excluded_cluster_ids"))
+        if action == "topics":
+            return topics_svc.listed(db, d.get("search", ""))
         if action == "review_list":
             return review_svc.list_items(db, status)
         if action == "review_approve":
@@ -444,7 +449,7 @@ def ice_control(action: str, conversation_id: Optional[str] = None,
             return documents_svc.set_document_enabled(
                 db, item_id, conversation_id, action == "document_enable")
     raise _bad_action("ice_control", action,
-                      ("scope_get", "scope_set", "review_list",
+                      ("scope_get", "scope_set", "topics", "review_list",
                        "review_approve", "review_reject", "review_undo", "registry_view",
                        "registry_edit", "project_register", "project_list",
                        "project_status", "project_goal", "project_reconcile",
