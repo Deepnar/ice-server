@@ -78,3 +78,51 @@ def test_the_script_hands_over_what_it_was_given(tmp_path):
     done = subprocess.run(["sh", str(ROOT / "src/mcp/skill/ice-hook.sh")], cwd=ROOT, input='{"prompt": "a"}', env=os.environ | {"PATH": f"{tmp_path}:{os.environ['PATH']}"}, capture_output=True, text=True)
     assert (done.returncode, done.stdout, done.stderr) == (0, "", "") and (tmp_path / "sent").read_text() == '{"prompt": "a"}'
     assert f"X-ICE-Repository: {ROOT}/.git" in (tmp_path / "asked").read_text()
+
+
+PI = """
+import extension from %s;
+const on = {}, ctx = { cwd: %s, sessionManager: { getSessionId: () => "s1" }, model: { id: "m" } };
+extension({ on: (name, does) => (on[name] = does) });
+const say = (text) => ({ messages: [{ role: "user", content: text }, { role: "assistant", content: [{ type: "thinking", thinking: "x" }, { type: "text", text: "to: " + text }] }, { role: "toolResult", content: [] }] });
+on.input({ text: "first", source: "interactive" }, ctx); on.input({ text: "not a person", source: "extension" }, ctx);
+on.agent_end(say("first"), ctx); await on.agent_settled({ aborted: false }, ctx);
+on.input({ text: "stopped", source: "interactive" }, ctx); on.agent_end(say("stopped"), ctx); await on.agent_settled({ aborted: true }, ctx);
+on.input({ text: "second", source: "interactive" }, ctx); await on.agent_settled({ aborted: false }, ctx);
+"""
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Pi runs on node")
+def test_pi_gets_an_extension_that_tells_what_was_said_and_answered(ice, tmp_path):
+    import http.server
+    came = []
+
+    class Ice(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            came.append((self.headers["X-ICE-Repository"], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *said):
+            pass
+    (tmp_path / "tools/pi").write_text(f'#!/bin/bash\nat="{tmp_path}/pi.on"\ncase "$2" in list) [ -f "$at" ] && echo "  ice http://localhost:{ice.port}/mcp" ;; add) touch "$at" ;; remove) rm -f "$at" ;; esac\n')
+    (tmp_path / "tools/pi").chmod(0o755)
+    extension = ice.person / ".pi/agent/extensions/ice.js"
+    assert "pi from now on" in ice("connect", "codex", "pi") and f"localhost:{ice.port}/agents/event" in extension.read_text()
+    ice("connect", "--only-ask", "pi")
+    assert not extension.exists() and (ice.person / ".agents/skills/ice/ice-hook.sh").exists()                              # Codex keeps its own
+    extension.write_text("mine")
+    assert "sessions are not kept" in ice("connect", "pi") and extension.read_text() == "mine"
+    ice("disconnect", "pi")
+    assert extension.read_text() == "mine"
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ice)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    told = tmp_path / "ice.mjs"
+    told.write_text((ROOT / "src/mcp/skill/ice-pi.js").read_text().replace("ICE_URL", f"http://127.0.0.1:{server.server_port}"))
+    (tmp_path / "try.mjs").write_text(PI % (json.dumps(str(told)), json.dumps(str(ROOT))))
+    done = subprocess.run(["node", str(tmp_path / "try.mjs")], capture_output=True, text=True, timeout=30)
+    server.shutdown()
+    assert done.returncode == 0, done.stderr
+    assert {at for at, _ in came} == {f"{ROOT}/.git"} and {event["session_id"] for _, event in came} == {"s1"}
+    assert [(e["hook_event_name"], e.get("prompt") or e.get("last_assistant_message")) for _, e in came] == [
+        ("UserPromptSubmit", "first"), ("Stop", "to: first"), ("UserPromptSubmit", "stopped"), ("UserPromptSubmit", "second")]

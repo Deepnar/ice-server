@@ -1783,12 +1783,14 @@ What an agent keeps with `ice_remember` is stored as the assistant's words, not 
 `src/mcp/skill/ice/SKILL.md` to `~/.claude/skills` or `~/.agents/skills` (read by Codex, OpenCode and Pi). *Tried 2026-12-26:* Claude Code connects; Codex with gemma4:e4b, asked about an earlier chat, called `ice_context`
 unprompted and answered rightly; OpenCode connects, no whole answer yet; Pi was not installed. That T3 Code passes the person's own agent settings on was read in its code (`ClaudeAdapter.ts`), not tried. `tests/smoke/test_agents_door.py` goes through the protocol itself.
 
-**Sessions reach ICE by the agent's own hooks** (`src/api/agent_sessions.py`, `POST /agents/event`; Claude Code and Codex). `ice connect` puts `src/mcp/skill/ice-hook.sh` beside the skill and an entry for `UserPromptSubmit` and `Stop` into
+**Sessions reach ICE by the agent's own hooks** (`src/api/agent_sessions.py`, `POST /agents/event`; Claude Code, Codex and Pi). `ice connect` puts `src/mcp/skill/ice-hook.sh` beside the skill and an entry for `UserPromptSubmit` and `Stop` into
 `~/.claude/settings.json` or `~/.codex/hooks.json`; the new file is written by ICE (`agents.with_hook`, `POST /agents/hooks`), so that no JSON is edited in bash, and what is there of the person's stays (`*.before-ice` is the file as it was). The script posts the
 event and prints nothing: ICE down costs the agent nothing, and that exchange is not kept. The message waits in memory until `Stop` brings the final answer, then `/memory/keep` runs after the reply; messages written while the agent worked belong to the
 same exchange; Claude Code's own notices (`<task-notification>`, `<system-reminder>`) are not the person's words. The chat is the session's id (`chat_uuid`, one rule at every address). The script also sends git's common folder, so that all worktrees are one
 project and an ICE in Docker, which cannot see the folder, knows it all the same (`settings.folder`; `ice code add` later gives that project its code). A repository without a project gets one (`projects.of_repository`); `keep_sessions: false` on a project keeps its
-sessions out. Codex skips a hook silently until the person allows it with `/hooks`. *Tried 2026-12-26* with the real Codex 0.153.4 and a stand-in model; Claude Code's fields are from its documentation, not tried. OpenCode and Pi: not yet.
+sessions out. Codex skips a hook silently until the person allows it with `/hooks`. Pi has no hooks but extensions: `src/mcp/skill/ice-pi.js` goes to `~/.pi/agent/extensions/ice.js` and sends the same two events, the answer once Pi has settled; what another extension types is left out. A file
+of that name that is not ICE's stays as it is. *Tried 2026-12-26:* Codex 0.153.4 and the 0.177.3 inside the ChatGPT app, Pi 1.12.0 (all three with a stand-in model), Claude Code 2.1.205 and the 2.1.354 inside the Claude app
+(signed in). Both apps were tried by their engine, not by clicking: the Claude app starts it with the person's own settings, the ChatGPT app asks for the yes to a hook in its own window. OpenCode: not yet.
 
 ### **11.3 Headless boot, the runtime lease, and standby**
 

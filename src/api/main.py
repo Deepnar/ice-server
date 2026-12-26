@@ -1082,7 +1082,7 @@ async def keep_exchange(done: Finished, db: Session = Depends(get_db)):
 
 
 class AgentEvent(BaseModel):
-    """What Claude Code and Codex hand to a hook, as far as ICE needs it."""
+    """What Claude Code and Codex hand to a hook, and ICE's extension in Pi sends in the same form, as far as ICE needs it."""
     hook_event_name: str
     session_id: str = Field(min_length=1)
     prompt: str = ""

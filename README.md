@@ -122,7 +122,7 @@ ice connect
 ```
 
 This gives Claude Code, Codex, OpenCode and Pi the same memory, each through its own command, for all your projects (`ice connect codex`: only that one;
-`ice disconnect` takes it out). They have it inside T3 Code too, which starts them with your own settings. Any other agent that speaks MCP takes the address
+`ice disconnect` takes it out). They have it inside T3 Code too, in the Code tab of the Claude app and in the ChatGPT app's Codex: all of these use your own settings. Any other agent that speaks MCP takes the address
 `http://localhost:8000/mcp` (streamable HTTP).
 
 - **The agent asks when it needs to.** ICE puts nothing into its prompt by itself. An agent sends its whole prompt again at every step, so an answer holds at most
@@ -130,7 +130,7 @@ This gives Claude Code, Codex, OpenCode and Pi the same memory, each through its
 - What it can do: look something up (`ice_context`), the story of one thing or decision (`ice_why`), what was said last (`ice_recent`), where something is
   defined (`ice_where`), keep a note you asked for (`ice_remember`), and read or add to a project's rules, decisions and tasks (`ice_project`). A project is
   found by the folder the agent works in.
-- **Your sessions are remembered.** What you say to Claude Code and Codex, and their final answer, is kept in ICE on this computer; not what they read or ran in between. Each repository
+- **Your sessions are remembered.** What you say to Claude Code, Codex and Pi, and their final answer, is kept in ICE on this computer; not what they read or ran in between. Each repository
   is a project of its own, made the first time you work there. Codex asks for your yes once: type `/hooks` in it. For one project not: `PUT /projects/NAME` with `{"keep_sessions": false}`; for
   none: `ice connect --only-ask`.
 - **Your code**: `ice code add ~/projects/shop` lets ICE read that folder, never change it. ICE then knows where everything in it is defined, follows your commits and edits, and
