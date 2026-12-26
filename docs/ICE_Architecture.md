@@ -450,6 +450,8 @@ The service validates names per tier and requires the tier's anchor (a project-t
 
 ### **3.6 Context Clusters**
 
+> The same table also holds **topics** (`topic = true`, `conversation_id` NULL), which go across chats: §11.9. This section is about the clusters inside one chat (`topic = false`).
+
 Context Clusters are conversation-scoped, automatically generated topical groupings of episodic turns. The context_clusters table holds id, name (LLM-generated short name), description (structured as DOMAIN: / CONTENT_TYPE: / RECURRING_ENTITIES: / SETTING_OR_CONTEXT: lines), tags (union of member turns' topic_tags), conversation_id FK, created_at / updated_at, and embedding Vector(1024) — the **centroid** of member turn embeddings, renormalised to unit length after every member change. Membership is many-to-many through episodic_cluster_links(episodic_id, cluster_id) with a composite primary key, so a turn may belong to multiple clusters (soft multi-assignment).
 
 The Clustering worker (workers/clustering.py::run_cluster_assignment, runtime-scheduled every 30 minutes + session-gap freshening, bounded to `settings.cluster_max_turns_per_run` = 25 unassigned turns per invocation) assigns each unassigned turn to the best existing cluster — combined score embedding_similarity + 0.08 per shared entity (capped at 0.30) + tag overlap — or to a new cluster when no candidate clears SIMILARITY_THRESHOLD = 0.6. The cluster name/description are regenerated only every NAME_REGEN_INTERVAL = 5 members to avoid naming churn. A separate run_cluster_merge callable (runtime-scheduled every 3 h) merges clusters in the same conversation with centroid similarity above MERGE_SIMILARITY_THRESHOLD = 0.90 (and a raw-similarity floor of 0.82). Full v5 mechanics in §8.5.
@@ -1052,7 +1054,7 @@ continues to orchestrate even when B2 reports `retrieve=false`.
 - **`look_in`** (chat request, `/memory/recall`): chats named for one message. Scope = this chat and those, replacing every other rule for that message, and the memory decision is not asked. A private chat cannot be named.
 - **Kept apart** (`scoping.kept_apart`): `conversations.used_elsewhere = false` (migration `b7d2f4a96c13`), or a project whose `settings.kept_apart` is true. Taken out of every open or project scope, of pulls that name no chat, and of recent turns; a chat picked by hand is read even so.
 - **Projects without a folder** group chats only: no code map, not polled. `DELETE /projects/{p}` keeps the chats and the folder; tasks, decisions, notes, code map and ICE's own commit hook go.
-- **Subjects** are clusters (`GET /chats/subjects`). Picked by hand they are the whole scope: an exchange not yet sorted no longer comes along. When clusters merge, the choice follows (`rebase_cold_members`).
+- **Subjects** are clusters inside one chat (`GET /chats/subjects`) or topics across chats (`/topics`, §11.9). Picked by hand they are the whole scope, together with the chat itself (`cluster_own`, since 2026-12-26): an exchange not yet sorted no longer comes along. When clusters merge, the choice follows (`rebase_cold_members`).
 - **Private means private:** the person's global notes no longer enter a private chat; only the chat's own do.
 
 **Precedence, most explicit first:**
@@ -1226,7 +1228,7 @@ budget. This is output integrity, not semantic qualification of rolling summarie
 
 **Runtime lease & standby (E7, 2026-07-16).** A `runtime_lease` pseudo-row in the same ledger (same pattern as the `session_end_burst` stamp) marks which *process* owns maintenance: the owning runtime stamps it on start and every tick, and releases it (`last_started = NULL`) on clean stop. `create_core(start_runtime: bool | None = None)` is lease-checked by default: a fresh foreign lease (< 180 s ≈ 3 ticks) means another process — the app or an `ice-mcp` session — owns maintenance, so this core's runtime starts in **standby**: its event jobs (this process's own post-flight chains, bookmark extractions) still run, but periodic/overdue dispatch, the session-end burst, and lease stamping stay with the owner; when the owner exits and its lease goes stale, the standby **promotes itself** on the next tick (`maintenance_runtime_promoted`). Cross-process event duplication is already safe (idempotency keys + the per-job claim lease above); what the lease serializes is the *dispatcher* — at most one process runs the periodic maintenance schedule. `start_runtime=True` force-owns (recovery), `False` starts no runtime at all (tests, pure-read tools).
 
-Cadences (`settings.maintenance_intervals`, seconds — the old beat schedule carried over, G9-aligned): cluster_assignment 1 800 · cluster_merge 10 800 · chunk_pending_documents 7 200 · write_pending_pieces 600 (exchanges saved before pieces existed, or whose own write failed) · decay_episodic/codex/procedural 5 400 · reflection 7 200 · batch_summarize 7 200 (switched off since the Z3 freeze: `runtime.job_switched_off`) · **conversation_summary 7 200 (switched off since the Z3 freeze) (C4, 2026-07-19 — the evolving whole-conversation summaries, §8.13; also a session-end-burst member; idempotent per covers_through so cadence passes on quiet conversations are no-ops)** · ~~compaction~~ (deleted with CODEX_V4, D11.2) · **maintenance_agent 43 200 (D1, 2026-07-17 — replaced sentinel_monitor's 1 800 entry; gpu lane, also rides the session-end burst)** · **ingest_folder 900 (C12, 2026-07-28 — the watch-folder scan that replaced the never-started drop-zone observer, §8.12)** · **project_poll 600 (E3, 2026-07-18 — the reconcile-on-commit fallback: checks registered projects for hook marker files + HEAD drift; the hook is the design, this is the ≤10-min lag path, §12.3)**. **Fine-tuning has no cadence** — it is consent-gated (D6/H5, §8.8): enough curated labels + a session end → runs only when `settings.auto_finetune` (default False), else one pending review-queue proposal.
+Cadences (`settings.maintenance_intervals`, seconds — the old beat schedule carried over, G9-aligned): cluster_assignment 1 800 · cluster_merge 10 800 · chunk_pending_documents 7 200 · write_pending_pieces 600 (exchanges saved before pieces existed, or whose own write failed) · topics 1 800 (§11.9; three minutes at a time, the rest is queued again) · decay_episodic/codex/procedural 5 400 · reflection 7 200 · batch_summarize 7 200 (switched off since the Z3 freeze: `runtime.job_switched_off`) · **conversation_summary 7 200 (switched off since the Z3 freeze) (C4, 2026-07-19 — the evolving whole-conversation summaries, §8.13; also a session-end-burst member; idempotent per covers_through so cadence passes on quiet conversations are no-ops)** · ~~compaction~~ (deleted with CODEX_V4, D11.2) · **maintenance_agent 43 200 (D1, 2026-07-17 — replaced sentinel_monitor's 1 800 entry; gpu lane, also rides the session-end burst)** · **ingest_folder 900 (C12, 2026-07-28 — the watch-folder scan that replaced the never-started drop-zone observer, §8.12)** · **project_poll 600 (E3, 2026-07-18 — the reconcile-on-commit fallback: checks registered projects for hook marker files + HEAD drift; the hook is the design, this is the ≤10-min lag path, §12.3)**. **Fine-tuning has no cadence** — it is consent-gated (D6/H5, §8.8): enough curated labels + a session end → runs only when `settings.auto_finetune` (default False), else one pending review-queue proposal.
 
 **Decay catch-up is closed-form:** the decay callables take `cycles: int = 1`, and the runtime computes `cycles = clamp(floor((now − last_finished)/interval), 1, 96)` from the job's own ledger row at dispatch — one UPDATE applies `rate ** cycles`, so a week of downtime collapses into a single statement and cycles can never double-count runs the tick already performed.
 
@@ -1851,7 +1853,7 @@ Two members deserve detail:
 **Nothing holds up the web part.** No query and no request to Ollama is made on the event loop between a message and its stored exchange. A test listens to every statement SQLAlchemy sends and fails when one is sent from the loop: it found the reload of an expired row after a commit, which reading the code had not.
 
 **Background work steps aside.**
-- `message_arrived` / `message_prepared` around the whole preparation, `generation_started` / `finished` around the writing: `runtime.answering`.
+- `message_arrived` / `message_prepared` around the whole preparation, `generation_started` / `finished` around the writing: `runtime.answering`. An answer written by a model on another server counts only while its memories are looked up (2026-12-26): the card here is free after that.
 - A model call of a job (`job_runtime()`, a context variable set by `_call`) is watched every 0.1 s. When someone waits for an answer its connection is closed, which makes Ollama stop, and *the same call* is made again once nobody has waited for a second (`let_answers_finish`). The job itself stays where it is: nothing it has written is lost. That is why the claim pass, which has no yield point (2026-10-17), can step aside too.
 - It waits outside the model's lock: the message may need the same model to read a picture. A model call made *for* a message is not in a job and never steps aside.
 - While waiting it looks once a second whether any session waits for a row lock. If so it stands down altogether (`JobYielded`) and is queued again: the lock might be its own, and the one who waits the very answer it waits for.
@@ -1875,6 +1877,39 @@ A model that thinks, asked the same: first word 12.7 s after its memories were r
 **Not done.** Two chats with two large models that do not fit together still take turns, and Ollama loads each again. A second message in a chat whose first is still being answered does not see that answer: ICE's page waits, T3 Code and Pi queue it. The reranker reads for one message at a time: reading for two at once would make both wait as long as the second does now.
 
 **Validation:** `tests/smoke/test_side_by_side.py`.
+
+### **11.9 Topics: what all chats together have been about (R3 1.10, 2026-12-26)**
+
+A topic holds exchanges from any number of chats; an exchange can be in several. `src/services/topics.py` is what a person does with them, `src/workers/topics.py` how ICE fills them, `/topics` the address.
+
+**A topic never limits a search by itself.** Automatic scoping to likely clusters lost 19 of 108 needed exchanges (§6.6), so only a person's choice does it: `subjects` of a chat, or `topics` with one message.
+- Several chosen topics mean what is in *any* of them. The chat itself is searched as well, and documents enabled in it.
+- Within "everything" or a project a topic narrows. Beside chats picked by hand (`chosen`, or `look_in`) it adds: what is in either.
+- A chat kept to itself is not opened by a topic; picking that chat does. A private chat is in no topic and is never read for one.
+- Every search leg applies the same filter (`_cluster_filter`), cold storage and facts included.
+
+**How they are made** (job `topics`, every half hour, three minutes at a time):
+1. The background model reads the new exchanges of one chat, twenty at a time, and writes one line per subject: which messages, its name, what it is about. A long chat is told what it was about before, so that "continue" goes on with it.
+2. The lines, not the messages, are embedded, with an instruction (`SAME_AREA`) and grouped: to the topic whose lines are nearest on average, if at least `topics_alike` (0.62), otherwise a new one. Topics that have grown alike are joined.
+3. The model names a topic when it holds 2, 4, 8 ... subjects, unless the person named it.
+
+**What the person did holds.** `topic_says` keeps what was put in or taken out. A joined topic only points to the other (`joined_into`), so parting gives back exactly what each held; a removed one is hidden and what comes near it goes nowhere. A correction moves the lines too (`teach`), so that what is like it goes the same way later. A topic made by hand is filled from what was already said (`topic_fill`: the model picks among the 120 nearest subject lines). That starts at once and not after quiet minutes, because the person is looking at it; an answer being written still goes first (`AT_ONCE`).
+
+**Ways that were tried and dropped** (three public stores):
+- grouping the messages themselves: "continue" is nearest to "continue"; 13 and 6 groups across chats, some alike only in form;
+- asking the small model for the topic directly: "Miscellaneous", and one story in fifteen topics; asking it for the area first: "Interests", "Work", or the example from the prompt;
+- the classifier's saved labels as a second hint: the topic labels of two subjects just under the cut overlap by 58 to 59%, and these are pairs like car cleaning and jeans care; of those above it some that belong together share none (electric cars, car accessories). Eleven labels are too coarse. The kind of request (`intent`) is no nearer for alike subjects than for others;
+- filling a hand-made topic by showing the model the messages: it put jokes under "selling old things"; shown the subject lines it picks right;
+- GraphRAG's written report per group as what is searched: a topic answers from the exchanges themselves.
+
+**Measured** on two public stores of about 50 short chats and 270 exchanges each:
+- 51 and 46 topics, 12 and 8 of them across chats (travel, cars, career documents, clothes, recipes, collections); the rest are chats about one thing. A story store of 78 chats gave 20.
+- A larger local model (Qwen3.6-35B), shown a message and six topics, picked the one it was filed under in 74 of 80 and 78 of 80 (guessing: 13 of 80).
+- Without a choice nothing changes: for 24 messages the search returned the same 1,748 pieces, in the same order with the same scores, by the code before and by this one with 31 topics present.
+- With a topic chosen every recalled exchange was inside it (11 of 11, and 13 of 13 with two chosen; without a choice 10 of 14 were about it).
+- Sorting 270 exchanges took the job 46 seconds, a topic made by hand is filled in a few seconds.
+
+**Not done:** levels ("cooking", inside it "bread"); the graph of people and things as a second signal, not needed so far; a screen (3.4).
 
 ## **12. Coding ICE (E-coding core, 2026-07-18)**
 
