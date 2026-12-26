@@ -15,13 +15,13 @@ from src.memory.models import EpisodicMemory, EpisodicPiece
 
 logger = structlog.get_logger("ice.memory.pieces")
 
-_LETTERS_PER_TOKEN = 4.2
+LETTERS_PER_TOKEN = 4.2
 _SENTENCE = re.compile(r"[^\n]+?(?:[.!?:](?=\s)|(?=\n)|$)")
 
 
 def cut(text, tokens=None):
     """[(start, stop)] of the pieces: whole sentences or lines together until about `tokens`; a longer one is split."""
-    room = int((tokens or settings.piece_tokens) * _LETTERS_PER_TOKEN)
+    room = int((tokens or settings.piece_tokens) * LETTERS_PER_TOKEN)
     pieces, start, stop = [], None, None
     for found in _SENTENCE.finditer(text or ""):
         if not found.group().strip():

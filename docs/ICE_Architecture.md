@@ -1990,6 +1990,28 @@ A project-attached conversation resolves its retrieval scope to the project's no
 
 **Validation (2026-07-18):** `tests/test_coding_core.py` 46/46 — all spec §5 checks 1–12 over the committed `tests/fixtures/mini_repo/` fixture (copied to scratch, git-inited; live DB, self-cleaning, LLM stubbed, decision embedder monkeypatched to fixed vectors); regressions: maintenance agent 43/43, runtime 49/49, services 48/48, mcp 21/21, timescope 61/61, session-scoping 13/13, memory-decision 31/31, router parity 31/31, smoke 69; migration downgrade/upgrade round-trip.
 
+### **12.6 The project's own documents (R3 2.5, 2026-12-26)**
+
+`src/coding/project_documents.py`, table **project_passages** (migration `d2f6b8a13c75`): README, `docs/` and the rules files for agents, so that what they say is found from a chat or an agent in the project. ICE reads the files and never writes one.
+
+**Not the way of §14.** A file somebody hands over becomes a conversation, with summaries and facts by the background model, about 6 s a section. A project's documents change with the work: facts taken from them would go on being told after the file says
+otherwise, and a repository of 6,000 passages would keep the model busy for ten hours. So nothing is derived. The file is what is right, the table can be thrown away and read again, and no background job (summaries, topics, fading, notes) ever sees it.
+
+- **What is read:** Markdown, reStructuredText, AsciiDoc and Org files that git lists, so not what `.gitignore` leaves out. A link is not followed, and nothing outside the folder is read. Up to `project_document_max_kb` a file and `project_passages_max` a project,
+  with a WARNING beyond. Not read: PDF, HTML, `.txt`; they can be added to a chat by hand (§14).
+- **Cutting:** at headings, each passage with the headings above it and its line. Small neighbours of one chapter stay together, a long part is split between sentences, a split table keeps its first two lines in each part. About `project_passage_tokens` each.
+- **Kept right:** looked at on a commit, every ten minutes, and before an answer in the project (`projects.documents_now`, `freshen_working_tree`). The dates and sizes of the files are compared first, then their hashes; a passage whose words are the same keeps its
+  vector. So an edit, an undone edit, another branch and a deleted file are all seen without a commit. While somebody waits, at most `project_documents_while_waiting` new passages are read; more are left to the background job, which commits every 300
+  passages and stands aside when the person comes back (`JobYielded`), going on from there.
+- **Search:** one more leg, `_documents_leg`: the nearest `project_documents_candidates` by words and by meaning, which then stand beside the memories before the reranker. Only when the chat or the agent is in the project; not when the message names a chat or topic to
+  look in, and not when it asks about a time. A passage reads `[From the project's file docs/x.md, line 42, under "…"; last changed 2026-03-04]`; `file` in the answer's list of used memories has path and line for an app to open. The date is the file's last commit, or its
+  own where it differs from it.
+
+**Measured** (Pi's, T3 Code's and ICE's own documents, 1,394 passages; 34 questions in other words, written from passages drawn at random before any search had run; only that one passage counts as right): it is among the 20 looked at for 26 questions, and after the reranker within the first
+1,000 tokens for 18. Passages of 200 tokens: 23 and 18; of 550: 27 and 15. Reading costs about 100 passages a second on the card, a search 6 ms, the reranker about half a second for twenty.
+
+`projects.project_status` and the block at the start of a sitting name the documents. Tests: `tests/smoke/test_project_documents.py`.
+
 ## **13. Ingestion Engine (F10/F14 conversation import, 2026-07-20)**
 
 `src/ingestion/` is **one replay engine, several front-ends**: it re-lives an exported chat history *through the full pipeline* (post-flight density/summary → codex → procedural → clustering → C4/batch summaries) so the result is mature memory, not a searchable archive. It is the **sibling of G23's `scripts/ice_import.py`** — that path is the id-preserving STATE-COPY (`kind: state-copy`); this one is REPLAY (`kind: replay` on the `ImportRun`). The store was empty at 1024 after the C17 wipe; F10 is its first real filler.

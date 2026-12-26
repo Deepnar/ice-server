@@ -17,7 +17,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from src.api.config import settings
-from src.memory.models import Conversation, Decision, EpisodicMemory, Project, ProjectState, ProjectTask
+from src.memory.models import Conversation, Decision, EpisodicMemory, Project, ProjectPassage, ProjectState, ProjectTask
 from src.memory.tokens import count as count_tokens
 from src.services.errors import NotFoundError, ValidationError
 
@@ -204,7 +204,8 @@ def remove_project(db: Session, ref, dry_run: bool = False) -> dict:
     project = resolve_project(db, ref)
     key = {"p": project.id}
     counts = {what: db.execute(text(f"SELECT count(*) FROM {table} WHERE project_id = :p"), key).scalar() for what, table in (
-        ("chats_kept", "conversations"), ("tasks", "tasks"), ("decisions", "decisions"), ("notes", "memory_slots"), ("code_and_facts", "codex_entities"))}
+        ("chats_kept", "conversations"), ("tasks", "tasks"), ("decisions", "decisions"), ("notes", "memory_slots"), ("code_and_facts", "codex_entities"),
+        ("document_passages", "project_passages"))}
     if dry_run:
         return {"project": project.name, "dry_run": True, **counts}
     for root in project.roots or []:
@@ -264,6 +265,7 @@ def project_status(db: Session, ref) -> dict:
         "tasks_open": db.query(ProjectTask).filter(
             ProjectTask.project_id == project.id,
             ProjectTask.status.in_(("pending", "active"))).count(),
+        "documents": documents(db, project.id),
     }
     return {
         "project_id": str(project.id), "name": project.name,
@@ -475,6 +477,7 @@ def session_start_data(db: Session, project: Project) -> dict:
         "decisions": [{"decision": d.decision,
                        "since": d.valid_from.strftime("%Y-%m-%d")
                        if d.valid_from else None} for d in decisions],
+        "documents": documents(db, project.id),
     }
     if state is not None and (
             last_session is None
@@ -497,6 +500,9 @@ def render_session_start(data: dict, *, include_constraints=True) -> str:
     if include_constraints and data.get("constraints"):
         lines.append("Constraints (do not violate):")
         lines += [f"- {c}" for c in data["constraints"]]
+    if data.get("documents"):
+        lines.append("Its documents, searched with every question: " + ", ".join(data["documents"][:12])
+                     + (f" and {len(data['documents']) - 12} more" if len(data["documents"]) > 12 else ""))
     if data.get("tasks"):
         lines.append("Open tasks:")
         lines += [f"- [{t['status']}] {t['title']}"
@@ -508,6 +514,18 @@ def render_session_start(data: dict, *, include_constraints=True) -> str:
                   + (f" (since {d['since']})" if d.get("since") else "")
                   for d in data["decisions"]]
     return "\n".join(lines)
+
+
+def documents_now(db: Session, project_id) -> None:
+    """Before an answer: an edited document is found as it is now, not as it was at the last commit."""
+    from src.coding.reconciler import read_documents
+    if project := db.get(Project, uuid.UUID(str(project_id))):
+        read_documents(db, project, at_most=settings.project_documents_while_waiting)
+
+
+def documents(db: Session, project_id) -> list[str]:
+    """The project's own files that are read, the ones nearest to its main folder first."""
+    return sorted((p for (p,) in db.query(ProjectPassage.path).filter_by(project_id=project_id).distinct()), key=lambda p: (p.count("/"), p.lower()))
 
 
 def chat_session_start(db: Session, project_id, *, include_constraints=True) -> Optional[str]:

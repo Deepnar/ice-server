@@ -118,6 +118,7 @@ class ContextFragment:
     rerank_text: Optional[str] = None
     # A fact's own searches that found it ("words", "meaning", "name"): the other kinds say it by `leg`.
     found_by: tuple = ()
+    file: Optional[str] = None          # "path:line", for a passage of the project's own documents
     fit: Optional[float] = None         # what the reranker gave it (log-odds of "relevant"), before any bonus; None when it did not read it
 
 # G9 (2026-08-08): every tunable number in this module moved to settings, so
@@ -661,11 +662,13 @@ class HybridRetrievalOrchestrator:
             # a date is a query constraint, not permission to remember.
             "cold": self._cold_lookup(prompt_keywords, conv_id, scope,
                                       prompt_embedding),
+            "documents": self._documents_leg(classification.prompt, prompt_embedding, scope),
         }
         for words, vector in also:
             legs["bm25"] = _best_of(legs["bm25"], self._bm25_episodic(classification, scope, conv_id, words))
             legs["vector"] = _best_of(legs["vector"], self._vector_episodic(vector, classification, scope, conv_id))
             legs["codex"] = _best_of(legs["codex"], self._facts_leg(words, vector, scope, conv_id))
+            legs["documents"] = _best_of(legs["documents"], self._documents_leg(words, vector, scope))
 
         # ── Dynamic leg weighting (blended over all active intents) ──
         # G9: the table itself is settings.retrieval_leg_* and the blend lives
@@ -1660,6 +1663,21 @@ class HybridRetrievalOrchestrator:
         self.last_rerank_top = max(scored) if reranked and scored else None
         self.last_search = {"found": len(fused), "read": min(len(fused), settings.retrieval_rerank_candidates) if reranked else 0}
         return fused, reranked
+
+    def _documents_leg(self, prompt, prompt_embedding, scope) -> List[ContextFragment]:
+        """The project's own documents (src/coding/project_documents.py), only from inside the project. Not when the message names the one chat or topic to
+        look in, and not when it asks about a time: a file is not something that was said then."""
+        if self._scope_project_id is None or prompt_embedding is None or (scope or {}).get("only_named") or self._active_timescope.mode != "current":
+            return []
+        from src.coding import project_documents
+        try:
+            return [ContextFragment(text=words, source_type="document", score=score, token_count=count_tokens(words), source_batch_id=str(row.id), found_by=found,
+                                    file=f"{row.path}:{row.line}")
+                    for row, found, score in project_documents.search(self.db, self._scope_project_id, prompt, prompt_embedding, settings.project_documents_candidates)
+                    for words in (project_documents.shown(row.path, row.line, row.heading, row.changed_at, row.text),)]
+        except Exception as err:
+            self._leg_degraded("documents", err)
+            return []
 
     def _nearest_pieces(self, prompt, fragments):
         """Give each exchange, or section of one, a short text for the reranker: how it begins and the pieces nearest to

@@ -647,6 +647,13 @@ class Settings(BaseSettings):
     summary_output_small_cap: int = Field(default=2048, ge=256)
 
     # Chunking (A1), used by document ingest.
+    # A project's own documents (src/coding/project_documents.py): passages of about this size, this many looked at for a question.
+    project_documents_enabled: bool = True
+    project_passage_tokens: int = Field(default=350, ge=50, le=2000)
+    project_documents_candidates: int = Field(default=20, ge=1, le=100)
+    project_documents_while_waiting: int = 40      # new passages read before an answer; more are read in the background
+    project_document_max_kb: int = 2000
+    project_passages_max: int = 40_000
     chunk_tokens: int = 550
     chunk_overlap_words: int = 50
 

@@ -97,6 +97,17 @@ def _mark_unreachable(db, project, state, reachable: bool) -> bool:
     return True
 
 
+def read_documents(db, project, at_most=None) -> None:
+    """The project's own documents as they are now (*at_most* new passages, when somebody waits). What goes wrong here does not stop the code map."""
+    from src.coding import project_documents
+    name = project.slug
+    try:
+        project_documents.sync(db, project, at_most=at_most)
+    except Exception as exc:
+        db.rollback()
+        logger.warning("project_documents_not_read", project=name, reason=type(exc).__name__, error=str(exc)[:300])
+
+
 def reconcile_project(db, project_id=None, force_full: bool = False) -> dict:
     """One reconcile pass for one project (D5 steps 1–5)."""
     from src.coding.code_graph import CodeExtractor
@@ -118,6 +129,7 @@ def reconcile_project(db, project_id=None, force_full: bool = False) -> dict:
         return {"status": "unreachable"}
     _mark_unreachable(db, project, state, reachable=True)
 
+    read_documents(db, project)
     head = _git(root, "rev-parse", "HEAD")
     if head is None:
         logger.warning("reconcile_not_a_repo", project=project.slug)
@@ -232,6 +244,8 @@ def poll_projects(db) -> dict:
         if marker.exists() or drifted:
             reconcile_project(db, project_id=project.id)
             out["reconciled"] += 1
+        else:
+            read_documents(db, project)                # edited but not committed, or the first reading was interrupted
     if out["reconciled"]:
         logger.info("project_poll", **out)
     return out
@@ -295,6 +309,7 @@ def freshen_working_tree(db, project) -> dict:
     root = Path(project.roots[0]) if project.roots else None
     if root is None or not root.is_dir():
         return {"status": "unreachable"}
+    read_documents(db, project, at_most=settings.project_documents_while_waiting)
     extractor = CodeExtractor(project)
     dirty = _dirty_code_files(root, extractor.reads)
     if dirty is None:

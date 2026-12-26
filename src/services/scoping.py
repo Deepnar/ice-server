@@ -232,13 +232,13 @@ def _chosen_scope(db: Session, conv: Optional[Conversation], look_in: Optional[l
         if apart := kept_apart(db, conv) - set(named):
             scope["exclude_conversation_ids"] = sorted(apart)
         if conv.project_id:
-            scope["project_id"] = str(conv.project_id)
+            scope.update(project_id=str(conv.project_id), only_named=True)
         return scope
 
     if look_in:
         scope["conversation_ids"] = branches.with_beginnings(db, [conv.id, *look_in])
         if conv.project_id:
-            scope["project_id"] = str(conv.project_id)
+            scope.update(project_id=str(conv.project_id), only_named=True)
         return scope
 
     own = branches.with_beginnings(db, [conv.id])        # this chat and what it begins with

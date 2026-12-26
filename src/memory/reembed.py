@@ -126,6 +126,10 @@ RULES: dict[str, TableRule] = {
     "decisions": TableRule(
         kind="text",
         select_sql="SELECT id, decision AS src FROM decisions"),
+    # What project_documents._write embeds: the file and the headings above it, then the words.
+    "project_passages": TableRule(
+        kind="text",
+        select_sql="SELECT id, path || E'\\n' || heading || E'\\n' || text AS src FROM project_passages"),
     "batch_summaries": TableRule(
         kind="text",
         select_sql="SELECT id, summary_text AS src FROM batch_summaries"),

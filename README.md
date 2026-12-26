@@ -133,6 +133,7 @@ This gives Claude Code, Codex, OpenCode and Pi the same memory, each through its
 - **Your sessions are remembered.** What you say to Claude Code, Codex and Pi, and their final answer, is kept in ICE on this computer; not what they read or ran in between. Each repository
   is a project of its own, made the first time you work there. Codex asks for your yes once: type `/hooks` in it. For one project not: `PUT /projects/NAME` with `{"keep_sessions": false}`; for
   none: `ice connect --only-ask`.
+- **The project's own documents** are found too: README, `docs/`, rules for agents, in Markdown, reStructuredText, AsciiDoc or Org. ICE reads them again when they change, says from which file and line something comes, and never changes them.
 - **What you settle is noticed.** When you and an agent agree how something is to be done from now on, in a session or in a commit message, ICE keeps it as a decision of that project, with its reason.
   A later decision that contradicts it takes its place; the old one stays in the history and can be brought back. No special words are needed.
 - **Your code**: `ice code add ~/projects/shop` lets ICE read that folder, never change it. ICE then knows where everything in it is defined, follows your commits and edits, and

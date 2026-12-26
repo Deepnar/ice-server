@@ -725,6 +725,7 @@ async def _chat_turn(request, background_tasks, db, only_memory):
     constraints_text = None
     if scope.get("project_id"):
         from src.services import projects as projects_svc
+        await asyncio.to_thread(projects_svc.documents_now, db, scope["project_id"])
         constraints_text = await asyncio.to_thread(
             lambda: projects_svc.chat_rules(db, scope["project_id"], classifier.embedder.encode(user_message, convert_to_tensor=False)))
         last_ts = prev_tags.timestamp if prev_tags else None

@@ -217,6 +217,24 @@ class EpisodicPiece(Base):
     embedding = Column(HALFVEC(1024), nullable=False)
 
 
+class ProjectPassage(Base):
+    """A part of one of a project's own documents (src/coding/project_documents.py). Read from the file, and read again when it changes."""
+    __tablename__ = "project_passages"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    path = Column(Text, nullable=False)
+    place = Column(Integer, nullable=False)                       # its number in the file
+    line = Column(Integer, nullable=False)
+    heading = Column(Text, nullable=False, default="")            # the headings above it
+    text = Column(Text, nullable=False)
+    file_hash = Column(Text, nullable=False)
+    text_hash = Column(Text, nullable=False)
+    changed_at = Column(DateTime(timezone=True), nullable=False)
+    embedding = Column(HALFVEC(1024), nullable=False)
+    search_words = _words("path || ' ' || heading || ' ' || text")
+
+
 class EpisodicClusterLink(Base):
     __tablename__ = "episodic_cluster_links"
 
