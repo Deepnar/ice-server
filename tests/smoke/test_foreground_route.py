@@ -39,8 +39,8 @@ def test_route_native_stream_and_failure_postflight(monkeypatch):
     active = {'count': 0}
     runtime = SimpleNamespace(
         message_arrived=lambda: None, message_prepared=lambda: None,
-        generation_started=lambda: active.update(count=active['count'] + 1),
-        generation_finished=lambda: active.update(count=active['count'] - 1),
+        generation_started=lambda here=True: active.update(count=active['count'] + 1),
+        generation_finished=lambda here=True: active.update(count=active['count'] - 1),
         notify_work_unit=lambda *_a, **_k: None,
         enqueue=lambda name, **kw: enqueued.append((name, kw)),
     )

@@ -106,6 +106,23 @@ def test_run_now_still_lets_an_answer_being_written_go_first(run):
     go(steps, is_open=False)
 
 
+def test_a_topic_just_made_is_filled_at_once_but_after_an_answer(run):
+    go, ran = run
+
+    async def steps(r):
+        r._loop = asyncio.get_running_loop()
+        r.note_user_activity()                      # someone is here right now: other work waits for quiet
+        r.enqueue("post_flight", batch_id="1")
+        r.generation_started()
+        r.enqueue("topic_fill", topic_id="1")
+        await settle(r)
+        assert ran == []
+        r.generation_finished()
+        await settle(r)
+        assert ran == ["fill"]
+    go(steps, is_open=False)
+
+
 def test_inside_the_hours_nothing_changes(run):
     go, ran = run
 
