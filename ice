@@ -77,15 +77,17 @@ known() {  # what an agent says about ICE now; empty when it is not connected
 }
 skill_at() { if [ "$1" = claude ]; then echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ice"; else echo "$HOME/.agents/skills/ice"; fi; }
 
-# Claude Code, Codex and Pi can also tell ICE by themselves what is said to them. Two by a hook, in a settings file that holds the person's own things too;
-# Pi by a small extension, a file of its own.
-hooks_in() { case "$1" in claude) echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" ;; codex) echo "${CODEX_HOME:-$HOME/.codex}/hooks.json" ;; pi) echo "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/ice.js" ;; esac; }
+# All four can also tell ICE by themselves what is said to them. Claude Code and Codex by a hook, in a settings file that holds the person's own things too;
+# OpenCode (from version 2) and Pi by a small extension, a file of its own.
+own_file() { case "$1" in opencode | pi) ;; *) return 1 ;; esac; }
+hooks_in() { case "$1" in claude) echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" ;; codex) echo "${CODEX_HOME:-$HOME/.codex}/hooks.json" ;; pi) echo "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/extensions/ice.js" ;;
+  opencode) case "$(opencode --version 2>/dev/null)" in 0.* | 1.* | v0.* | v1.* | *" v0."* | *" v1."*) ;; *) echo "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins/ice.js" ;; esac ;; esac; }
 hook() {  # hook AGENT [SCRIPT]: put ICE's hook into its settings, or take it out. ICE writes the new file; the old one stays when anything is wrong
   local file new; file="$(hooks_in "$1")"; [ -n "$file" ] || return 0
-  if [ "$1" = pi ]; then
+  if own_file "$1"; then
     [ ! -f "$file" ] || grep -q 'Put here by `ice connect`' "$file" || { [ -z "${2:-}" ]; return; }     # someone's own ice.js
     [ -n "${2:-}" ] || { rm -f "$file"; return 0; }
-    mkdir -p "$(dirname "$file")" && sed "s|ICE_URL|$URL|" src/mcp/skill/ice-pi.js > "$file"; return
+    mkdir -p "$(dirname "$file")" && sed "s|ICE_URL|$URL|" "src/mcp/skill/ice-$1.js" > "$file"; return
   fi
   [ -f "$file" ] || { [ -n "${2:-}" ] || return 0; mkdir -p "$(dirname "$file")"; }
   if [ -f "$file" ]; then new="$(cat "$file")"; else new=""; fi
@@ -119,8 +121,8 @@ connect() {
     at="$(skill_at "$agent")"; mkdir -p "$at"; cp src/mcp/skill/ice/SKILL.md "$at/SKILL.md"
     echo "  $agent: connected. It asks ICE by itself when it needs to; new sessions have it."; done=1
     [ -n "$(hooks_in "$agent")" ] || continue
-    if [ -z "$keep" ]; then hook "$agent" || true; [ "$agent" = pi ] || rm -f "$at/ice-hook.sh"; continue; fi
-    [ "$agent" = pi ] || sed "s|ICE_URL|$URL|" src/mcp/skill/ice-hook.sh > "$at/ice-hook.sh"
+    if [ -z "$keep" ]; then hook "$agent" || true; own_file "$agent" || rm -f "$at/ice-hook.sh"; continue; fi
+    own_file "$agent" || sed "s|ICE_URL|$URL|" src/mcp/skill/ice-hook.sh > "$at/ice-hook.sh"
     if hook "$agent" "$at/ice-hook.sh"; then keeping="$keeping $agent"; else echo "  $agent: its sessions are not kept, because $(hooks_in "$agent") could not be changed. Is ICE running? (ice start)"; fi
   done
   if [ -n "$keeping" ]; then

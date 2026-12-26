@@ -130,7 +130,7 @@ This gives Claude Code, Codex, OpenCode and Pi the same memory, each through its
 - What it can do: look something up (`ice_context`), the story of one thing or decision (`ice_why`), what was said last (`ice_recent`), where something is
   defined (`ice_where`), keep a note you asked for (`ice_remember`), and read or add to a project's rules, decisions and tasks (`ice_project`). A project is
   found by the folder the agent works in.
-- **Your sessions are remembered.** What you say to Claude Code, Codex and Pi, and their final answer, is kept in ICE on this computer; not what they read or ran in between. Each repository
+- **Your sessions are remembered.** What you say to Claude Code, Codex, OpenCode (version 2) and Pi, and their final answer, is kept in ICE on this computer; not what they read or ran in between. Each repository
   is a project of its own, made the first time you work there. Codex asks for your yes once: type `/hooks` in it. For one project not: `PUT /projects/NAME` with `{"keep_sessions": false}`; for
   none: `ice connect --only-ask`.
 - **The project's own documents** are found too: README, `docs/`, rules for agents, in Markdown, reStructuredText, AsciiDoc or Org. ICE reads them again when they change, says from which file and line something comes, and never changes them.

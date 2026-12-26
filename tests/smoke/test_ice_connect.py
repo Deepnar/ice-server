@@ -92,6 +92,64 @@ on.input({ text: "second", source: "interactive" }, ctx); await on.agent_settled
 """
 
 
+OPENCODE = """
+import plugin from %s;
+const here = %s, S = (id) => ({ sessionID: id }), at = { directory: here };
+const says = (id, text, type = "user", location = at) => ({ type: "session.inbox.enqueued", location, data: { ...S(id), item: { type, payload: { text } } } });
+const wrote = (id, text) => ({ type: "session.text.ended", location: at, data: { ...S(id), text } });
+const done = (id, how = "succeeded") => ({ type: `session.execution.${how}`, data: S(id) });
+async function* events() {
+  yield { type: "model.updated", data: {} };
+  yield says("s1", "first");
+  yield { type: "session.step.started", location: at, data: { ...S("s1"), model: { id: "m" } } };
+  yield wrote("s1", "I look."); yield says("helper", "count the files"); yield wrote("helper", "Three."); yield done("helper");
+  yield wrote("s1", "Sorted by name."); yield done("s1");
+  yield says("s1", "a note of the program", "synthetic"); yield says("s2", "in another folder", "user", { directory: "/elsewhere" }); yield wrote("s2", "no"); yield done("s2");
+  yield says("s1", "stopped"); yield done("s1", "interrupted"); yield says("s1", "second"); yield wrote("s1", "Yes."); yield done("s1");
+}
+plugin.setup({ location: at, event: { subscribe: events }, session: { get: async ({ sessionID }) => (sessionID === "helper" ? { parentID: "s1" } : {}) } });
+"""
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="the extension is JavaScript")
+def test_opencode_gets_one_too_and_a_helper_is_not_the_person(ice, tmp_path):
+    import http.server
+    came = []
+
+    class Ice(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            came.append((self.headers["X-ICE-Repository"], json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *said):
+            pass
+    tool, settings = tmp_path / "tools/opencode", ice.person / ".config/opencode"
+    settings.mkdir(parents=True)
+
+    def version(name):
+        tool.write_text(f'#!/bin/bash\ncase "$1" in --version) echo "{name}" ;; mcp) echo \'{{"mcp":{{"ice":{{"url":"http://localhost:{ice.port}/mcp"}}}}}}\' > {json.dumps(str(settings / "opencode.json"))} ;; esac\n')
+        tool.chmod(0o755)
+    extension = settings / "plugins/ice.js"
+    version("1.17.13")
+    assert "from now on" not in ice("connect", "opencode") and not extension.exists()                                       # version 1 has no such door
+    version("opencode v2.0.26")
+    assert "opencode from now on" in ice("connect", "opencode") and f"localhost:{ice.port}/agents/event" in extension.read_text()
+    ice("disconnect", "opencode")
+    assert not extension.exists()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Ice)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    told = tmp_path / "ice-opencode.mjs"
+    told.write_text((ROOT / "src/mcp/skill/ice-opencode.js").read_text().replace("ICE_URL", f"http://127.0.0.1:{server.server_port}"))
+    (tmp_path / "try-opencode.mjs").write_text(OPENCODE % (json.dumps(str(told)), json.dumps(str(ROOT))))
+    done = subprocess.run(["node", str(tmp_path / "try-opencode.mjs")], capture_output=True, text=True, timeout=30)
+    server.shutdown()
+    assert done.returncode == 0, done.stderr
+    assert {at for at, _ in came} == {f"{ROOT}/.git"} and {event["session_id"] for _, event in came} == {"s1"}
+    assert [(e["hook_event_name"], e.get("prompt") or e.get("last_assistant_message")) for _, e in came] == [
+        ("UserPromptSubmit", "first"), ("Stop", "Sorted by name."), ("UserPromptSubmit", "stopped"), ("UserPromptSubmit", "second"), ("Stop", "Yes.")]
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="Pi runs on node")
 def test_pi_gets_an_extension_that_tells_what_was_said_and_answered(ice, tmp_path):
     import http.server
