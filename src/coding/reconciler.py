@@ -154,10 +154,8 @@ def reconcile_project(db, project_id=None, force_full: bool = False) -> dict:
         fact_stats = derive_project_facts(db, project)
         commits = [head]
     else:
-        py_changed = [f for f in changed if f.endswith(".py")
-                      and not any(part in extractor.ignores
-                                  for part in Path(f).parts)]
-        graph_stats = extractor.sync_files(db, py_changed) if py_changed else {}
+        code_changed = [f for f in changed if extractor.reads(f)]
+        graph_stats = extractor.sync_files(db, code_changed) if code_changed else {}
         fact_stats = derive_project_facts(db, project, changed_files=changed)
         rev_list = _git(root, "rev-list", f"{last}..{head}", strip=False)
         commits = [c.strip() for c in (rev_list or "").splitlines() if c.strip()] \
@@ -242,8 +240,8 @@ def poll_projects(db) -> dict:
 
 # ── E11: reconcile-on-read (working-tree freshness) ─────────────────────────
 
-def _dirty_python_files(root, ignores):
-    """Ignore-filtered changed/added/deleted/untracked .py files from
+def _dirty_code_files(root, reads):
+    """Changed/added/deleted/untracked files the map reads (*reads* says which), from
     ``git status --porcelain``; None when git itself fails (not a repo).
     A rename line contributes both sides — old path deletes, new creates."""
     out = _git(root, "status", "--porcelain", strip=False)
@@ -257,11 +255,8 @@ def _dirty_python_files(root, ignores):
         sides = path_part.split(" -> ") if " -> " in path_part else [path_part]
         for side in sides:
             rel = side.strip().strip('"')
-            if not rel.endswith(".py"):
-                continue
-            if any(part in ignores for part in Path(rel).parts):
-                continue
-            files.add(rel)
+            if reads(rel):
+                files.add(rel)
     return sorted(files)
 
 
@@ -302,7 +297,7 @@ def freshen_working_tree(db, project) -> dict:
     if root is None or not root.is_dir():
         return {"status": "unreachable"}
     extractor = CodeExtractor(project)
-    dirty = _dirty_python_files(root, extractor.ignores)
+    dirty = _dirty_code_files(root, extractor.reads)
     if dirty is None:
         return {"status": "no_git"}
     if not dirty:                       # clean/just-committed: one git status

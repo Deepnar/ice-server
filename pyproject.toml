@@ -30,6 +30,15 @@ dependencies = [
     "sqlalchemy>=2.0.50",
     "structlog>=26.1.0",
     "torch>=2.11.0",
+    "tree-sitter>=0.25",
+    "tree-sitter-c>=0.24",
+    "tree-sitter-c-sharp>=0.23,!=0.25.1",
+    "tree-sitter-cpp>=0.23",
+    "tree-sitter-go>=0.25",
+    "tree-sitter-java>=0.23",
+    "tree-sitter-javascript>=0.25",
+    "tree-sitter-rust>=0.24",
+    "tree-sitter-typescript>=0.23",
     "uvicorn>=0.48.0",
 ]
 

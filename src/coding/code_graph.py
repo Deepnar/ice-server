@@ -1,5 +1,5 @@
-"""E1b — the code graph: deterministic Python `ast` extraction into the ONE
-codex, namespaced (spec D2/D3).
+"""E1b — the code graph: what is where in a project's code, read from the code itself into the ONE
+codex, namespaced (spec D2/D3). Python by its own `ast`, other languages by `languages.py`.
 
 Entities are POINTERS, never bodies: canonical name
 ``"{project_slug}:{module}.{qualname}"`` (casefolded — the codex convention;
@@ -20,9 +20,8 @@ edges share the deterministic per-project batch id (rev 5), which
 ``_scope_batch_ids`` adds to an attached project's scope. The read side renders
 a project's derived entities as code-graph anchors (``_code_graph_anchors``).
 
-Other languages arrive later behind the same ``CodeExtractor`` seam
-(tree-sitter candidate); only Python ships now — ICE itself is the first
-project.
+A Python module is named as Python names it (``src.memory.facts``), any other file by its path (``src/store.ts``): its extension stays, since
+``store.ts``, ``store.css`` and ``store.go`` are three files. Two names in one file that differ only in case (``button``, ``Button``) are both kept.
 """
 import ast
 import uuid
@@ -31,9 +30,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from src.api.config import settings
 import structlog
-from sqlalchemy import text
+from sqlalchemy import insert, text
+
+from src.api.config import settings
+from src.coding.languages import LANGUAGES, MAX_BYTES, Places, read
 
 from src.memory.models import CodexEdge, CodexEntity
 
@@ -47,6 +48,8 @@ DEFAULT_IGNORES = {
     ".ruff_cache", ".pytest_cache", ".eggs", "dist", "build",
     "models", "data", "logs",
 }
+ALWAYS_IGNORED = {"node_modules", "__pycache__", "venv"}      # where git says what belongs to the project, only these
+FILES_AT_ONCE = 400
 
 
 def code_graph_batch_id(project_id) -> uuid.UUID:
@@ -78,6 +81,7 @@ class ParsedFile:
     import_modules: set = field(default_factory=set)     # dotted module names imported
     imported_names: dict = field(default_factory=dict)   # local name -> "module.qualname" or "module"
     calls: list = field(default_factory=list)            # [(caller_qualname, callee_local_ref)]
+    # Python: imported_names as above. Other languages: local name -> (what the import says, name there); import_modules as written.
     parse_error: Optional[str] = None
 
 
@@ -97,7 +101,7 @@ def _signature(node) -> str:
 
 def _doc_first_line(node) -> str:
     doc = ast.get_docstring(node, clean=True)
-    if not doc:
+    if not doc or not doc.strip():
         return ""
     return doc.strip().splitlines()[0].strip()
 
@@ -187,8 +191,7 @@ class _FileVisitor(ast.NodeVisitor):
 
 
 class CodeExtractor:
-    """Full + incremental parse for one project (the language seam — a future
-    tree-sitter extractor implements the same iter/parse/sync surface)."""
+    """Full + incremental parse for one project."""
 
     def __init__(self, project):
         self.project = project
@@ -197,6 +200,7 @@ class CodeExtractor:
         extra = set((project.settings or {}).get("ignore", []))
         self.ignores = DEFAULT_IGNORES | extra
         self.batch_id = code_graph_batch_id(project.id)
+        self._places: Optional[Places] = None
 
     # ── Discovery / parsing ─────────────────────────────────────────────
 
@@ -206,24 +210,40 @@ class CodeExtractor:
                 return root
         return self.roots[0] if self.roots else None
 
-    def iter_python_files(self) -> list:
-        """Relative .py paths across all roots, ignore-filtered, capped."""
+    def reads(self, rel_path: str) -> bool:
+        """Whether this file belongs in the map: in a language it reads, and not in a folder of other people's or made code."""
+        path = Path(rel_path)
+        return (path.suffix == ".py" or path.suffix in LANGUAGES) and not any(p in self.ignores or p.startswith(".") for p in path.parts[:-1])
+
+    def _listed(self, root: Path) -> list:
+        """Every file of the project under *root*. In a git repository git says which: what .gitignore leaves out is not the project's."""
+        from src.coding.reconciler import _git
+        listed = _git(root, "-c", "core.quotepath=off", "ls-files", "-co", "--exclude-standard", strip=False)
+        if listed is not None:
+            self.ignores -= DEFAULT_IGNORES - ALWAYS_IGNORED - set((self.project.settings or {}).get("ignore", []))
+            return sorted(set(filter(None, listed.splitlines())))
+        return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+    def iter_files(self) -> list:
+        """Relative paths of the code across all roots, ignore-filtered, capped."""
         out = []
         for root in self.roots:
             if not root.is_dir():
                 continue
-            for p in sorted(root.rglob("*.py")):
-                rel = p.relative_to(root)
-                if any(part in self.ignores for part in rel.parts):
-                    continue
-                out.append(str(rel))
-                if len(out) >= settings.code_graph_max_files:
-                    logger.warning("code_graph_file_cap", cap=settings.code_graph_max_files,
-                                   project=self.slug)
-                    return out
-        return out
+            out += [f for f in self._listed(root) if self.reads(f)]
+        if len(out) > settings.code_graph_max_files:
+            logger.warning("code_graph_file_cap", files=len(out), cap=settings.code_graph_max_files, project=self.slug)
+        return out[:settings.code_graph_max_files]
+
+    def places(self) -> Places:
+        if self._places is None:
+            root = self.roots[0]
+            self._places = Places(root, [f for f in self._listed(root) if not any(p in self.ignores or p.startswith(".") for p in Path(f).parts[:-1])])
+        return self._places
 
     def module_name(self, rel_path: str) -> str:
+        if not rel_path.endswith(".py"):
+            return rel_path
         parts = list(Path(rel_path).parts)
         parts[-1] = parts[-1][:-3]  # strip .py
         if parts[-1] == "__init__":
@@ -233,12 +253,19 @@ class CodeExtractor:
     def parse_file(self, rel_path: str) -> Optional[ParsedFile]:
         """Parse the working tree as-is (the map must match what the agent
         sees). Returns None when the file is gone (treated as a deletion by
-        sync); a syntax error returns a ParsedFile with parse_error set."""
+        sync); a Python syntax error returns a ParsedFile with parse_error set."""
         root = self._root_for(rel_path)
         path = root / rel_path if root else None
-        if path is None or not path.is_file():
+        if path is None or not path.is_file() or not self.reads(rel_path):
             return None
         pf = ParsedFile(module=self.module_name(rel_path), rel_path=rel_path)
+        if path.suffix != ".py":
+            source = path.read_bytes()
+            if len(source) > MAX_BYTES:
+                logger.info("code_graph_file_too_large", file=rel_path, bytes=len(source), project=self.slug)
+                return None
+            read(pf, source, LANGUAGES[path.suffix], ParsedSymbol)
+            return pf
         source = path.read_text(encoding="utf-8", errors="replace")
         try:
             tree = ast.parse(source)
@@ -253,67 +280,60 @@ class CodeExtractor:
 
     # ── Sync (delete-and-recreate with canonical-stable updates) ─────────
 
-    def _file_entities(self, db, rel_path: str) -> dict:
-        rows = db.query(CodexEntity).filter(
-            CodexEntity.project_id == self.project.id,
-            CodexEntity.source == SOURCE_STATIC,
-            CodexEntity.properties["file_path"].astext == rel_path,
-        ).all()
-        return {e.canonical_name: e for e in rows}
+    def _file_entities(self, db, rel_paths: list) -> dict:
+        """What the map holds for these files: path -> canonical name -> entity."""
+        out: dict = {f: {} for f in rel_paths}
+        for e in db.query(CodexEntity).filter(CodexEntity.project_id == self.project.id, CodexEntity.source == SOURCE_STATIC,
+                                              CodexEntity.properties["file_path"].astext.in_(rel_paths)):
+            out[e.properties["file_path"]][e.canonical_name] = e
+        return out
 
     def _entity_payload(self, sym: ParsedSymbol, rel_path: str) -> str:
         doc = f" — {sym.doc_first_line}" if sym.doc_first_line else ""
         return f"{sym.signature}{doc}  ({rel_path}:{sym.line_start})"
 
-    def _upsert_symbol(self, db, pf: ParsedFile, sym: ParsedSymbol,
-                       existing: dict, stats: dict) -> CodexEntity:
-        display = f"{pf.module}.{sym.qualname}" if sym.qualname else pf.module
-        canonical = canonical_for(self.slug, pf.module, sym.qualname)
-        props = {
-            "display_name": display,
-            "kind": sym.kind,
-            "file_path": pf.rel_path,
-            "line_start": sym.line_start,
-            "line_end": sym.line_end,
-            "signature": sym.signature,
-            "docstring_summary": sym.doc_first_line,
-            "project_slug": self.slug,
-        }
+    def _upsert_symbol(self, db, pf: ParsedFile, sym: ParsedSymbol, existing: dict, stats: dict, known: dict, taken: dict) -> CodexEntity:
+        """*known*: canonical name -> id of everything in the project's map. *taken*: the names of this file so far."""
+        python = pf.rel_path.endswith(".py")
+        display = (f"{pf.module}{'.' if python else ':'}{sym.qualname}" if sym.qualname else pf.module)
+        module, n = pf.module, 1
+        while taken.setdefault(canonical_for(self.slug, module, sym.qualname), sym.qualname) != sym.qualname:
+            n += 1                                      # another name here is the same but for its case
+            module = f"{pf.module}~{n}"
+        canonical = canonical_for(self.slug, module, sym.qualname)
+        values = dict(
+            entity_type=sym.kind, context_payload=self._entity_payload(sym, pf.rel_path), project_id=self.project.id, source=SOURCE_STATIC,
+            properties={"display_name": display, "kind": sym.kind, "file_path": pf.rel_path, "line_start": sym.line_start, "line_end": sym.line_end,
+                        "signature": sym.signature, "docstring_summary": sym.doc_first_line, "project_slug": self.slug})
         ent = existing.pop(canonical, None)
+        if ent is None and canonical in known:
+            # Known under another file path (the file moved), or a second time in this file: the name stays unique.
+            ent = db.get(CodexEntity, known[canonical])
         if ent is None:
-            # A stale row under another file path (file move) — same canonical
-            # must not violate the unique constraint.
-            ent = db.query(CodexEntity).filter_by(canonical_name=canonical).first()
-        if ent is None:
-            ent = CodexEntity(
-                id=uuid.uuid5(uuid.NAMESPACE_URL, f"ice:code:{canonical}"),
-                canonical_name=canonical, aliases=[], tags=[],
-                entity_type=sym.kind, description="",
-                properties=props,
-                context_payload=self._entity_payload(sym, pf.rel_path),
-                embedding=None,             # rev 9: code entities skip embeddings
-                project_id=self.project.id, source=SOURCE_STATIC,
-                last_updated=datetime.now(timezone.utc),
-            )
+            ent = CodexEntity(id=uuid.uuid5(uuid.NAMESPACE_URL, f"ice:code:{canonical}"), canonical_name=canonical, aliases=[], tags=[], description="",
+                              embedding=None,             # rev 9: code entities skip embeddings
+                              last_updated=datetime.now(timezone.utc), **values)
             db.add(ent)
+            known[canonical] = ent.id
             stats["created"] += 1
         else:
-            ent.entity_type = sym.kind
-            ent.properties = props
-            ent.context_payload = self._entity_payload(sym, pf.rel_path)
-            ent.project_id = self.project.id
-            ent.source = SOURCE_STATIC
-            ent.last_updated = datetime.now(timezone.utc)
+            for name, value in values.items():
+                if getattr(ent, name) != value:
+                    setattr(ent, name, value)
+                    ent.last_updated = datetime.now(timezone.utc)
             stats["updated"] += 1
         return ent
 
-    def _delete_entities(self, db, entities, stats: dict) -> None:
+    def _delete_entities(self, db, entities, stats: dict, known: dict) -> None:
+        entities = list(entities)
+        if not entities:
+            return
+        ids = [e.id for e in entities]
+        db.query(CodexEdge).filter(CodexEdge.source_id.in_(ids) | CodexEdge.target_id.in_(ids)).delete(synchronize_session=False)
         for ent in entities:
-            db.query(CodexEdge).filter(
-                (CodexEdge.source_id == ent.id) | (CodexEdge.target_id == ent.id)
-            ).delete(synchronize_session=False)
+            known.pop(ent.canonical_name, None)
             db.delete(ent)
-            stats["deleted"] += 1
+        stats["deleted"] += len(entities)
 
     def sync_files(self, db, rel_paths: list) -> dict:
         """Incremental delete-and-recreate for the given files (spec D5 step 1):
@@ -331,49 +351,49 @@ class CodeExtractor:
         db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:pid))"),
                    {"pid": str(self.project.id)})
         parsed: list = []
-        for rel in dict.fromkeys(rel_paths):        # de-dupe, keep order
-            existing = self._file_entities(db, rel)
-            pf = self.parse_file(rel)
-            if pf is None:                          # file deleted
-                self._delete_entities(db, existing.values(), stats)
-                continue
-            stats["files"] += 1
-            if pf.parse_error:
-                # Rev 12: keep the last good map (a broken working tree is
-                # usually mid-edit); mark the module unit as the parse_error
-                # pointer. No symbol deletions, no edge rebuild.
-                stats["parse_errors"] += 1
-                module_canonical = canonical_for(self.slug, pf.module)
-                ent = existing.get(module_canonical)
-                if ent is None:
-                    ent = self._upsert_symbol(db, pf, ParsedSymbol(
-                        "", "module", 1, 1, f"module {pf.module}", ""),
-                        existing={}, stats=stats)
-                ent.properties = {**(ent.properties or {}),
-                                  "parse_error": pf.parse_error}
-                ent.last_updated = datetime.now(timezone.utc)
-                logger.warning("code_graph_parse_error", file=rel,
-                               error=pf.parse_error, project=self.slug)
-                continue
-            entity_map = {}
-            for sym in pf.symbols:
-                ent = self._upsert_symbol(db, pf, sym, existing, stats)
-                entity_map[sym.qualname] = ent
-            # leftovers under this file = symbols that vanished from it
-            self._delete_entities(db, existing.values(), stats)
-            parsed.append((pf, entity_map))
-        db.flush()   # entities BEFORE edges — no relationship() to order FKs
-
-        for pf, entity_map in parsed:
-            self._rebuild_edges(db, pf, entity_map, stats)
+        known = dict(db.query(CodexEntity.canonical_name, CodexEntity.id).filter(CodexEntity.project_id == self.project.id, CodexEntity.source == SOURCE_STATIC).all())
+        rel_paths = list(dict.fromkeys(rel_paths))
+        for start in range(0, len(rel_paths), FILES_AT_ONCE):
+            some = rel_paths[start:start + FILES_AT_ONCE]
+            here = self._file_entities(db, some)
+            for rel in some:
+                self._sync_file(db, rel, here[rel], known, parsed, stats)
+            db.flush()   # entities BEFORE edges — no relationship() to order FKs
+            if len(rel_paths) > FILES_AT_ONCE:
+                for held in [o for o in db.identity_map.values() if isinstance(o, CodexEntity)]:
+                    db.expunge(held)                    # a large project does not have to be in memory all at once
+        self._rebuild_edges(db, parsed, known, stats)
         db.commit()
         logger.info("code_graph_sync", project=self.slug, **stats)
         return stats
 
+    def _sync_file(self, db, rel: str, existing: dict, known: dict, parsed: list, stats: dict) -> None:
+        pf, taken = self.parse_file(rel), {}
+        if pf is None:                                  # file deleted
+            return self._delete_entities(db, existing.values(), stats, known)
+        stats["files"] += 1
+        if pf.parse_error:
+            # Rev 12: keep the last good map (a broken working tree is
+            # usually mid-edit); mark the module unit as the parse_error
+            # pointer. No symbol deletions, no edge rebuild.
+            stats["parse_errors"] += 1
+            ent = existing.get(canonical_for(self.slug, pf.module))
+            if ent is None:
+                ent = self._upsert_symbol(db, pf, ParsedSymbol("", "module", 1, 1, f"module {pf.module}", ""), {}, stats, known, taken)
+            ent.properties = {**(ent.properties or {}), "parse_error": pf.parse_error}
+            ent.last_updated = datetime.now(timezone.utc)
+            logger.warning("code_graph_parse_error", file=rel, error=pf.parse_error, project=self.slug)
+            return None
+        ids = {sym.qualname: self._upsert_symbol(db, pf, sym, existing, stats, known, taken).id for sym in pf.symbols}
+        # leftovers under this file = symbols that vanished from it
+        self._delete_entities(db, existing.values(), stats, known)
+        parsed.append((pf, ids))
+        return None
+
     def full_sync(self, db) -> dict:
         """Bootstrap / force-push fallback: sync every discoverable file, then
         drop derived rows whose file no longer exists."""
-        files = self.iter_python_files()
+        files = self.iter_files()
         live = set(files)
         stats = self.sync_files(db, files)
         stale = db.query(CodexEntity).filter(
@@ -383,7 +403,7 @@ class CodeExtractor:
         gone = [e for e in stale
                 if (e.properties or {}).get("file_path") not in live]
         if gone:
-            self._delete_entities(db, gone, stats)
+            self._delete_entities(db, gone, stats, {})
             db.commit()
         total = stats["resolved"] + stats["heuristic"]
         ratio = (stats["heuristic"] / total) if total else 0.0
@@ -395,105 +415,90 @@ class CodeExtractor:
 
     # ── Edge resolution ──────────────────────────────────────────────────
 
-    def _lookup(self, db, canonical: str) -> Optional[CodexEntity]:
-        return db.query(CodexEntity).filter(
-            CodexEntity.canonical_name == canonical,
-            CodexEntity.source == SOURCE_STATIC,
-        ).first()
-
-    def _resolve_call(self, db, pf: ParsedFile, entity_map: dict,
-                      caller: str, ref: str):
+    def _resolve_call(self, pf: ParsedFile, ids: dict, caller: str, ref: str, known: dict, functions: dict):
         """Best-effort static resolution (spec D2 — no type inference).
-        Returns (target_entity, confidence) or None."""
+        Returns (target id, confidence) or None. *functions*: a function's own name -> the ids that carry it."""
+        sure = settings.code_graph_resolved_confidence
+        python = pf.rel_path.endswith(".py")
+        around = caller.split(".")
         # self.method() → the caller's class
         if ref.startswith("self."):
-            method = ref[5:]
-            cls = caller.rsplit(".", 1)[0] if "." in caller else None
-            if cls:
-                target = entity_map.get(f"{cls}.{method}") or self._lookup(
-                    db, canonical_for(self.slug, pf.module, f"{cls}.{method}"))
+            for n in range(len(around) - 1, 0, -1):
+                target = ids.get(".".join([*around[:n], ref[5:]])) or known.get(canonical_for(self.slug, pf.module, ".".join([*around[:n], ref[5:]])))
                 if target is not None:
-                    return target, settings.code_graph_resolved_confidence
-            return None
-        # same-module qualname (foo, Cls.method)
-        target = entity_map.get(ref)
-        if target is not None:
-            return target, settings.code_graph_resolved_confidence
-        if "." in ref:
-            # imported prefix + attribute — alias map ("from a import C" /
-            # "import a.b as c") or a full "import a.b" module path. Note
-            # canonical_for(slug, "a.b", "c") == canonical_for(slug, "a.b.c"),
-            # so a resolved prefix concatenates straight into the canonical.
-            head, attr = ref.rsplit(".", 1)
-            prefix = pf.imported_names.get(head)
-            if prefix is None and head in pf.import_modules:
-                prefix = head
-            if prefix:
-                target = self._lookup(
-                    db, canonical_for(self.slug, f"{prefix}.{attr}"))
+                    return target, sure
+                if python:
+                    break
+            if python or "." in ref[5:]:
+                return None
+            ref = ref[5:]                               # the type may be in another file (Go, C++)
+        else:
+            # same-module qualname (foo, Cls.method); elsewhere than in Python also what stands beside the caller
+            for n in range(0 if python else len(around), -1, -1):
+                target = ids.get(".".join([*around[:n], ref]))
                 if target is not None:
-                    return target, settings.code_graph_resolved_confidence
-            return None
-        imported = pf.imported_names.get(ref)
-        if imported:
-            target = self._lookup(db, canonical_for(self.slug, imported))
-            if target is not None:
-                return target, settings.code_graph_resolved_confidence
+                    return target, sure
+            head, _, attr = ref.rpartition(".")
+            imported = pf.imported_names.get(head or ref)
+            if not python and imported is not None:
+                where, name = imported
+                file = self.places().find(pf.rel_path, where)
+                if file is None:
+                    return None                         # from a library
+                target = known.get(canonical_for(self.slug, file, attr if head and not name else ".".join(filter(None, [name, attr if head else ""]))))
+                if target is not None:
+                    return target, sure
+                ref = attr if head and not name else name or ref       # handed on by an index file: by its name, below
+                if head and name:
+                    return None
+            elif head:
+                # imported prefix + attribute — alias map ("from a import C" /
+                # "import a.b as c") or a full "import a.b" module path. Note
+                # canonical_for(slug, "a.b", "c") == canonical_for(slug, "a.b.c"),
+                # so a resolved prefix concatenates straight into the canonical.
+                prefix = imported or (head if head in pf.import_modules else None)
+                target = known.get(canonical_for(self.slug, f"{prefix}.{attr}")) if prefix and python else None
+                return (target, sure) if target is not None else None
+            elif imported:
+                target = known.get(canonical_for(self.slug, imported))
+                if target is not None:
+                    return target, sure
         # heuristic: a unique function of that name anywhere in the project
-        # (Postgres LIKE escapes with backslash by default — underscores in
-        # identifiers must not act as wildcards)
-        pattern = ref.casefold().replace("\\", "\\\\").replace("_", r"\_")
-        rows = db.query(CodexEntity).filter(
-            CodexEntity.project_id == self.project.id,
-            CodexEntity.source == SOURCE_STATIC,
-            CodexEntity.entity_type == "function",
-            CodexEntity.canonical_name.like(f"%.{pattern}"),
-        ).limit(2).all()
-        if len(rows) == 1:
-            return rows[0], settings.code_graph_heuristic_confidence
-        return None
+        named = functions.get(ref.casefold(), ())
+        return (named[0], settings.code_graph_heuristic_confidence) if len(named) == 1 else None
 
-    def _add_edge(self, db, src: CodexEntity, tgt: CodexEntity, relation: str,
-                  confidence: float, seen: set, stats: dict) -> None:
-        key = (src.id, tgt.id, relation)
-        if src.id == tgt.id or key in seen:
+    def _rebuild_edges(self, db, parsed: list, known: dict, stats: dict) -> None:
+        """The outgoing static edges of the parsed files, made anew."""
+        if not parsed:
             return
-        seen.add(key)
-        db.add(CodexEdge(
-            source_id=src.id, target_id=tgt.id, relation=relation,
-            strength=1.0, source_batch=self.batch_id, confidence="active",
-            extraction_confidence=confidence, negated=False,
-            valid_from=datetime.now(timezone.utc), source=SOURCE_STATIC,
-        ))
-        stats["edges"] += 1
-        stats["resolved" if confidence >= settings.code_graph_resolved_confidence else "heuristic"] += 1
-
-    def _rebuild_edges(self, db, pf: ParsedFile, entity_map: dict,
-                       stats: dict) -> None:
-        module_ent = entity_map.get("")
-        if module_ent is None:
-            return
-        # outgoing static edges of this file's entities are fully rebuilt
-        ids = [e.id for e in entity_map.values()]
-        db.query(CodexEdge).filter(
-            CodexEdge.source_id.in_(ids),
-            CodexEdge.source == SOURCE_STATIC,
-        ).delete(synchronize_session=False)
-        seen: set = set()
-        for mod in sorted(pf.import_modules):
-            target = self._lookup(db, canonical_for(self.slug, mod))
-            if target is not None:
-                self._add_edge(db, module_ent, target, "imports",
-                               settings.code_graph_resolved_confidence, seen, stats)
-        for caller, ref in pf.calls:
-            src = entity_map.get(caller)
-            if src is None:
-                continue
-            resolved = self._resolve_call(db, pf, entity_map, caller, ref)
-            if resolved is None:
-                continue
-            target, conf = resolved
-            self._add_edge(db, src, target, "calls", conf, seen, stats)
+        functions: dict = {}
+        for canonical, fid in db.query(CodexEntity.canonical_name, CodexEntity.id).filter(
+                CodexEntity.project_id == self.project.id, CodexEntity.source == SOURCE_STATIC, CodexEntity.entity_type == "function"):
+            functions.setdefault(canonical.rsplit(".", 1)[-1], []).append(fid)
+        now, rows = datetime.now(timezone.utc), []
+        sources = [i for _, ids in parsed for i in ids.values()]
+        for start in range(0, len(sources), 10_000):
+            db.query(CodexEdge).filter(CodexEdge.source_id.in_(sources[start:start + 10_000]), CodexEdge.source == SOURCE_STATIC).delete(synchronize_session=False)
+        for pf, ids in parsed:
+            found: dict = {}
+            for mod in sorted(pf.import_modules):
+                file = mod if pf.rel_path.endswith(".py") else self.places().find(pf.rel_path, mod)
+                target = known.get(canonical_for(self.slug, file)) if file else None
+                if target is not None:
+                    found.setdefault((ids[""], target, "imports"), settings.code_graph_resolved_confidence)
+            for caller, ref in dict.fromkeys(pf.calls):
+                resolved = self._resolve_call(pf, ids, caller, ref, known, functions) if caller in ids else None
+                if resolved is not None:
+                    found.setdefault((ids[caller], resolved[0], "calls"), resolved[1])
+            for (src, tgt, relation), confidence in found.items():
+                if src == tgt:
+                    continue
+                rows.append(dict(source_id=src, target_id=tgt, relation=relation, strength=1.0, source_batch=self.batch_id, confidence="active",
+                                 extraction_confidence=confidence, negated=False, valid_from=now, source=SOURCE_STATIC))
+                stats["edges"] += 1
+                stats["resolved" if confidence >= settings.code_graph_resolved_confidence else "heuristic"] += 1
+        for start in range(0, len(rows), 5_000):
+            db.execute(insert(CodexEdge), rows[start:start + 5_000])
 
 
 def where_symbol_rows(db, symbol: str, project_id=None) -> list:

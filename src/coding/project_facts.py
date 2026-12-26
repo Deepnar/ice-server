@@ -77,10 +77,21 @@ def _parse_dependencies(root: Path):
             data["node"] = {"declared": doc.get("dependencies", {})}
         except json.JSONDecodeError:
             pass
+    go = _read(root, "go.mod")
+    if go is not None:
+        files.append("go.mod")
+        data["go"] = {"declared": dict(re.findall(r"^\s*(?:require\s+)?([\w.-]+\.[\w.-]+/\S+)\s+(v\S+)\s*$", go, re.M))}       # those marked "// indirect" are not the project's own choice
+    cargo = _read(root, "Cargo.toml")
+    if cargo is not None:
+        files.append("Cargo.toml")
+        try:
+            asked = tomllib.loads(cargo).get("dependencies", {})
+            data["rust"] = {"declared": {k: v if isinstance(v, str) else v.get("version", "") for k, v in asked.items()}}
+        except tomllib.TOMLDecodeError:
+            pass
     if not data:
         return None
-    n = len(data.get("python", {}).get("declared", [])) + \
-        len(data.get("node", {}).get("declared", {}))
+    n = sum(len(d["declared"]) for d in data.values())
     return data, f"Declared dependencies ({n} top-level) with resolved versions where a lockfile exists.", files
 
 
