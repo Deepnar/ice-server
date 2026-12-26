@@ -50,11 +50,38 @@ def resolve_project(db: Session, ref) -> Project:
     proj = (db.query(Project).filter_by(slug=str(ref)).first()
             or db.query(Project).filter_by(name=str(ref)).first())
     if not proj and Path(str(ref)).is_absolute():
-        inside = [(len(root), p) for p in db.query(Project).all() for root in p.roots or [] if Path(str(ref)).is_relative_to(root)]
+        inside = [(len(root), p) for p in db.query(Project).all() for root in folders(p) if Path(str(ref)).is_relative_to(root)]
         proj = max(inside, key=lambda i: i[0])[1] if inside else None
     if not proj:
         raise NotFoundError(f"Project not found: {ref}")
     return proj
+
+
+def folders(project: Project) -> list[str]:
+    """Its folders of code, or the one an agent worked in that ICE itself cannot read (ICE in Docker, before `ice code add`)."""
+    seen_by_agent = (project.settings or {}).get("folder")
+    return project.roots or ([seen_by_agent] if seen_by_agent else [])
+
+
+def of_repository(db: Session, folder: str) -> Project:
+    """The project of the repository an agent works in, made when there is none."""
+    try:
+        return resolve_project(db, folder)
+    except NotFoundError:
+        pass
+    path, name = Path(folder), Path(folder).name or folder
+    taken = lambda name: db.query(Project).filter((Project.name == name) | (Project.slug == _slugify(name))).first() is not None
+    if taken(name):
+        name = f"{path.parent.name} {name}".strip()
+    first, n = name, 2
+    while taken(name):
+        name, n = f"{first} {n}", n + 1
+    made = register_project(db, name, folder if path.is_dir() else None)
+    project = db.get(Project, uuid.UUID(made["project_id"]))
+    if not project.roots:
+        project.settings = {**(project.settings or {}), "folder": folder}
+        db.commit()
+    return project
 
 
 # ── Registration + bootstrap (USER-REQUIRED entry point) ────────────────────
@@ -103,25 +130,28 @@ def register_project(db: Session, name: str, root: Optional[str] = None,
     name = name.strip()
     if not name:
         raise ValidationError("project name required")
-    if db.query(Project).filter_by(name=name).first():
-        raise ValidationError(f"project name already registered: {name}")
-    slug = _slugify(slug or name)
-    if db.query(Project).filter_by(slug=slug).first():
-        raise ValidationError(f"project slug already registered: {slug}")
-
-    project = Project(name=name, slug=slug, roots=[str(root_path)] if root_path else [],
-                      settings={"replay_git_log": bool(replay_git_log)})
-    db.add(project)
+    # Known from an agent's sessions already, before ICE could read the folder: the same project, which now gets its code.
+    project = next((p for p in db.query(Project).all() if not p.roots and folders(p) == [str(root_path)]), None) if root_path else None
+    if project is None:
+        if db.query(Project).filter_by(name=name).first():
+            raise ValidationError(f"project name already registered: {name}")
+        slug = _slugify(slug or name)
+        if db.query(Project).filter_by(slug=slug).first():
+            raise ValidationError(f"project slug already registered: {slug}")
+        project = Project(name=name, slug=slug, roots=[str(root_path)] if root_path else [],
+                          settings={"replay_git_log": bool(replay_git_log)})
+        db.add(project)
+    else:
+        name, slug, project.roots = project.name, project.slug, [str(root_path)]
     db.flush()
     if root_path is None:
         db.add(ProjectState(project_id=project.id, updated_at=datetime.now(timezone.utc)))
         db.commit()
         logger.info("project_registered", project_id=str(project.id), chats_only=True)
         return {"status": "registered", "project_id": str(project.id), "name": name, "slug": slug, "root": None}
-    state = ProjectState(project_id=project.id,
-                         current_branch=_git(root_path, "branch", "--show-current"),
-                         last_reconciled_commit=_git(root_path, "rev-parse", "HEAD"),
-                         updated_at=datetime.now(timezone.utc))
+    state = db.get(ProjectState, project.id) or ProjectState(project_id=project.id)
+    state.current_branch, state.last_reconciled_commit = _git(root_path, "branch", "--show-current"), _git(root_path, "rev-parse", "HEAD")
+    state.updated_at = datetime.now(timezone.utc)
     db.add(state)
     db.commit()
 
@@ -149,8 +179,8 @@ def register_project(db: Session, name: str, root: Optional[str] = None,
     return report
 
 
-def change_project(db: Session, ref, *, name: Optional[str] = None, kept_apart: Optional[bool] = None) -> dict:
-    """Its name, and whether chats outside it may use what is in it."""
+def change_project(db: Session, ref, *, name: Optional[str] = None, kept_apart: Optional[bool] = None, keep_sessions: Optional[bool] = None) -> dict:
+    """Its name, whether chats outside it may use what is in it, and whether what is said to coding agents in its folder is kept."""
     project = resolve_project(db, ref)
     if name is not None:
         name = " ".join(name.split())
@@ -161,6 +191,8 @@ def change_project(db: Session, ref, *, name: Optional[str] = None, kept_apart: 
         project.name = name
     if kept_apart is not None:
         project.settings = {**(project.settings or {}), "kept_apart": kept_apart}
+    if keep_sessions is not None:
+        project.settings = {**(project.settings or {}), "keep_sessions": keep_sessions}
     db.commit()
     return project_status(db, project.id)
 

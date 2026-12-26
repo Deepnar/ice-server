@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from src.api import client_chat, look_again, stopping
+from src.api import agent_sessions, client_chat, look_again, stopping
 from src.api.answers import about_the_search, collect, only_the_answer, used_memories
 from src.api.chat_commands import command_sse_stream, is_command, try_handle
 from src.api.config import settings
@@ -1079,6 +1079,44 @@ async def keep_exchange(done: Finished, db: Session = Depends(get_db)):
         return JSONResponse({"error": "The exchange could not be kept; send it again."}, status_code=503)
     client_chat.ended(asked.message, done.answer)
     return {"id": stored, "already_kept": False}
+
+
+class AgentEvent(BaseModel):
+    """What Claude Code and Codex hand to a hook, as far as ICE needs it."""
+    hook_event_name: str
+    session_id: str = Field(min_length=1)
+    prompt: str = ""
+    last_assistant_message: Optional[str] = None
+    turn_id: str = ""                                   # Codex's name for one exchange
+    prompt_id: str = ""                                 # Claude Code's
+    model: Union[str, dict, None] = None
+
+
+@app.post("/agents/event")
+async def agent_event(event: AgentEvent, request: Request, after: BackgroundTasks):
+    """A coding agent's own hook (`ice connect` sets it up): the person's message is remembered until the agent has finished, then the exchange is kept.
+    Answered at once and with nothing: the agent never waits for ICE, and nothing of ICE's gets into its work."""
+    if event.hook_event_name == "UserPromptSubmit":
+        agent_sessions.said(event.session_id, event.prompt)
+    elif event.hook_event_name == "Stop" and (answer := (event.last_assistant_message or "").strip()):
+        if message := agent_sessions.answered(event.session_id):
+            after.add_task(_keep_session, event, message, answer, agent_sessions.repository_of(request.headers.get("X-ICE-Repository", "")))
+    return {}
+
+
+async def _keep_session(event: AgentEvent, message: str, answer: str, repository: str):
+    own_id = event.turn_id or event.prompt_id or hashlib.sha256(f"{message}\0{answer}".encode()).hexdigest()[:32]
+
+    def place():
+        with SessionLocal() as db:
+            return agent_sessions.place(db, event.session_id, repository) is not None
+    if not await asyncio.to_thread(place):
+        return
+    with SessionLocal() as db:
+        kept = await keep_exchange(Finished(conversation_id=event.session_id, id=own_id, message=message, answer=answer,
+                                            model=event.model if isinstance(event.model, str) else ""), db)
+    if isinstance(kept, JSONResponse):
+        logger.warning("agent_exchange_not_kept", session=event.session_id)
 
 
 async def respond(chunks, model: str, streamed: bool, conversation_id=None, with_events: bool = False):

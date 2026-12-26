@@ -20,6 +20,7 @@ class NewProject(BaseModel):
 class Changes(BaseModel):
     name: Optional[str] = None
     kept_apart: Optional[bool] = None    # true: only the project's own chats use what is in it
+    keep_sessions: Optional[bool] = None    # false: what is said to coding agents in its folder is not kept
 
 
 class Goal(BaseModel):
@@ -63,7 +64,7 @@ def status(project: str, db: Session = Depends(get_db)):
 @router.put("/{project}")
 def change(project: str, body: Changes, db: Session = Depends(get_db)):
     with service_errors():
-        return projects.change_project(db, project, name=body.name, kept_apart=body.kept_apart)
+        return projects.change_project(db, project, name=body.name, kept_apart=body.kept_apart, keep_sessions=body.keep_sessions)
 
 
 @router.delete("/{project}")

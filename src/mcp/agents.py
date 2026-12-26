@@ -4,12 +4,13 @@ An agent sends its whole prompt again at every step, tools included, so what it 
 one about 1,000. It cannot delete, approve or change settings either. Answers are plain text, no larger than `agent_memory_tokens` unless more is asked for.
 Each request stands alone, so an agent goes on working when ICE was restarted in between.
 """
+import json
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Literal, Optional
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
 from src.api.config import settings
@@ -162,3 +163,38 @@ class _Door:
 
 
 routes = [Route(path, _Door(path), include_in_schema=False) for path in DOORS]
+
+
+# ── Hooks: the agent's own settings file, with ICE's hook in it or taken out ──
+
+HOOKED = ("UserPromptSubmit", "Stop")
+
+
+def with_hook(kept: str, command: Optional[str]) -> str:
+    """The settings file *kept* (Claude Code's settings.json, Codex's hooks.json) with ICE's hook running *command*, or without it. All else stays as it is."""
+    whole = json.loads(kept) if kept.strip() else {}
+    hooks = whole.get("hooks", {}) if isinstance(whole, dict) else None
+    if not isinstance(hooks, dict):
+        raise ValueError("not a settings file with hooks")
+    for event in HOOKED:
+        others = [{**group, "hooks": rest} if len(rest) < len(group["hooks"]) else group for group in hooks.get(event, [])
+                  if (rest := [h for h in group["hooks"] if not str(h.get("command", "")).endswith("ice-hook.sh'")]) or not group["hooks"]]
+        if command:
+            others.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+        hooks.pop(event, None) if not others else hooks.__setitem__(event, others)
+    whole.pop("hooks", None) if not hooks else whole.__setitem__("hooks", hooks)
+    return json.dumps(whole, indent=2, ensure_ascii=False) + "\n"
+
+
+async def _hooks(request):
+    """In: the path of the hook's script on the first line, none to take the hook out; then the file. Out: the file as it should be."""
+    try:
+        at, _, kept = (await request.body()).decode().partition("\n")
+        if "'" in at:
+            raise ValueError("a folder with ' in its name")
+        return PlainTextResponse(with_hook(kept, f"sh '{at}'" if at else None))
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        return PlainTextResponse(f"This settings file could not be read: {exc}", status_code=400)
+
+
+routes.append(Route("/agents/hooks", _hooks, methods=["POST"], include_in_schema=False))

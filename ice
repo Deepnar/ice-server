@@ -77,8 +77,20 @@ known() {  # what an agent says about ICE now; empty when it is not connected
 }
 skill_at() { if [ "$1" = claude ]; then echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/ice"; else echo "$HOME/.agents/skills/ice"; fi; }
 
+# Claude Code and Codex can also tell ICE by themselves what is said to them: a hook, in a settings file that holds the person's own things too.
+hooks_in() { case "$1" in claude) echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" ;; codex) echo "${CODEX_HOME:-$HOME/.codex}/hooks.json" ;; esac; }
+hook() {  # hook AGENT [SCRIPT]: put ICE's hook into its settings, or take it out. ICE writes the new file; the old one stays when anything is wrong
+  local file new; file="$(hooks_in "$1")"; [ -n "$file" ] || return 0
+  [ -f "$file" ] || { [ -n "${2:-}" ] || return 0; mkdir -p "$(dirname "$file")"; }
+  if [ -f "$file" ]; then new="$(cat "$file")"; else new=""; fi
+  new="$(printf '%s\n%s' "${2:-}" "$new" | curl -fsS -m 10 -X POST --data-binary @- "$URL/agents/hooks")" && [ -n "$new" ] || return 1
+  [ ! -f "$file" ] || cp -p "$file" "$file.before-ice"
+  printf '%s\n' "$new" > "$file"
+}
+
 connect() {
-  local agent at done=0 found="" said
+  local agent at done=0 found="" said keep=1 keeping=""
+  if [ "${1:-}" = "--only-ask" ]; then keep=""; shift; fi
   for agent in ${@:-$AGENTS}; do
     case " $AGENTS " in *" $agent "*) ;; *) echo "ICE can connect: $AGENTS. For any other agent, give it this address as an MCP server (streamable HTTP): $URL/mcp" >&2; return 1 ;; esac
     command -v "$agent" >/dev/null 2>&1 && found="$found $agent" || { [ $# -eq 0 ] || echo "  $agent is not installed here."; }
@@ -100,7 +112,15 @@ connect() {
     fi
     at="$(skill_at "$agent")"; mkdir -p "$at"; cp src/mcp/skill/ice/SKILL.md "$at/SKILL.md"
     echo "  $agent: connected. It asks ICE by itself when it needs to; new sessions have it."; done=1
+    [ -n "$(hooks_in "$agent")" ] || continue
+    if [ -z "$keep" ]; then hook "$agent" || true; rm -f "$at/ice-hook.sh"; continue; fi
+    sed "s|ICE_URL|$URL|" src/mcp/skill/ice-hook.sh > "$at/ice-hook.sh"
+    if hook "$agent" "$at/ice-hook.sh"; then keeping="$keeping $agent"; else echo "  $agent: its sessions are not kept, because $(hooks_in "$agent") could not be changed. Is ICE running? (ice start)"; fi
   done
+  if [ -n "$keeping" ]; then
+    echo "What you say to$keeping from now on, and the final answers, are kept in ICE on this computer, by project. To be asked only: ice connect --only-ask"
+    case "$keeping" in *codex*) echo "Codex wants your yes for this once: open codex, type /hooks, and allow the two of ICE." ;; esac
+  fi
   [ "$done" = 0 ] || echo "To take ICE out again: ice disconnect"
 }
 
@@ -109,6 +129,7 @@ disconnect() {
   for agent in ${@:-$AGENTS}; do
     command -v "$agent" >/dev/null 2>&1 || continue
     [ -n "$(known "$agent")" ] || continue
+    hook "$agent" || echo "  $agent: ICE's hook could not be taken out of $(hooks_in "$agent"). Start ICE and do this again, or delete the entries that end in ice-hook.sh there."
     case "$agent" in
       claude) claude mcp remove --scope user ice ;;
       codex) codex mcp remove ice ;;
@@ -183,6 +204,7 @@ ice backup     save every memory        ice restore F  bring a backup back
 ice models     models from other servers: ice models add openrouter | list | remove NAME
 ice code       let ICE read a folder of code: ice code add FOLDER | list | remove FOLDER
 ice connect    give Claude Code, Codex, OpenCode and Pi this memory (ice connect codex: only that one); ice disconnect
+               and keep what is said to Claude Code and Codex, by project; not that: ice connect --only-ask
 ice update     back up, then get the newest version
 H
   ;;
