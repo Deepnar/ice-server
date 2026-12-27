@@ -372,7 +372,7 @@ def evaluate_turn(batch_id: str, prompt: str, response: str,
                     log.warning("post_flight_stage_failed", stage=stage_name,
                                 error_type=type(exc).__name__)
                     failures.append(exc)
-            # E8: in a chat of a project, one more call reads what the exchange settled for the project.
+            # In a chat of a project, one more call each reads what the exchange settled for the project, and what it left to do.
             project_id = db.execute(
                 text("SELECT project_id FROM conversations WHERE id = :cid"),
                 {"cid": turn.conversation_id}).scalar()
@@ -382,6 +382,8 @@ def evaluate_turn(batch_id: str, prompt: str, response: str,
                                         text_content=turn.raw_text,
                                         source_batch=turn.batch_id,
                                         origin="turn", when=turn.timestamp)
+                from src.workers.open_work import note_open_work
+                note_open_work(db, project_id=project_id, text_content=turn.raw_text, source_batch=turn.batch_id, origin="turn", when=turn.timestamp)
             if failures:
                 raise failures[0]
 

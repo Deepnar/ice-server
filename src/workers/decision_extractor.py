@@ -8,6 +8,9 @@ A new rule is compared with the ones in force that are nearest in meaning, in on
 beside it is replaced, journaled, and `review.undo` brings it back. When that call fails both stand, and the log says so. What was said earlier never
 replaces what was said later, in whatever order they are read.
 
+A rule that came out of something that went wrong is offered to the person as a trap (`offer_traps`): the rule holds either way, a yes puts it on the list
+of traps with what happened.
+
 A new rule is also held against the facts from the project's chats (`mark_changed_facts`): "she wants tabs" is still what was said, but no longer how it is.
 
 Runs after each exchange of a chat in a project (post_flight) and, for commit messages, as the runtime job `decision_extract` (reconciler).
@@ -37,6 +40,13 @@ For each earlier sentence write:
 - then: what it says is done, wanted or chosen, in a few words
 - now: what the settled rule says about that same thing, in a few words, or "nothing" when the rule is about another thing
 - so: "changed" when then and now cannot both be followed today; "same" when they agree or fit together; "other" when now is "nothing", or the sentence only asks, suggests, gives a reason or states a fact about the world
+
+"""
+
+WENT_WRONG = """An exchange between a person and the assistant that works on their project gave the rules below. For each rule write:
+- happened: what had already gone wrong in this project that led to it, as the exchange tells it, in a few words, or "nothing" when it is a wish, a plan, a taste or an agreement
+- showed: how it was noticed, in a few words, or "nothing"
+- so: "went wrong" when something had gone wrong and the rule keeps it from happening again; "chosen" otherwise
 
 """
 
@@ -95,7 +105,34 @@ def run_decision_extraction(db, project_id=None, text_content: str = "", source_
     pid, when = uuid.UUID(str(project_id)), datetime.fromisoformat(when) if isinstance(when, str) else when
     kept = [reconcile_and_insert(db, pid, rule, _embed(rule["decision"]), source_batch, origin=origin, when=when) for rule in rules]
     changed = [fact for rule in kept if rule["status"] in ("recorded", "both_stand", "superseded") for fact in mark_changed_facts(db, rule["id"], llm)["changed"]]
-    return {"status": "read", "rules": kept, **({"facts_changed": changed} if changed else {})}
+    offered = offer_traps(db, [rule.get("id") or rule.get("existing") for rule in kept if rule["status"] != "outdated"], text_content, llm)
+    return {"status": "read", "rules": kept, **({"facts_changed": changed} if changed else {}), **({"traps_offered": offered} if offered else {})}
+
+
+def offer_traps(db, decision_ids, said: str, llm) -> list[str]:
+    """Ask the person about the rules in *decision_ids* that came out of something that went wrong: one waiting question each, once. Returns the questions."""
+    asked = {row.item_content.get("decision_id") for row in db.query(ReviewQueue).filter_by(item_type="trap")}
+    rules = [rule for i in dict.fromkeys(filter(None, decision_ids)) if i not in asked and (rule := db.get(Decision, uuid.UUID(i))) is not None
+             and rule.decision_type == "decision" and rule.valid_until is None]
+    if not rules:
+        return []
+    names = [f"R{n}" for n in range(1, len(rules) + 1)]
+    listed = "\n".join(f"{name}: {rule.decision}" for name, rule in zip(names, rules))
+    answer = llm(f"{WENT_WRONG}The rules:\n{listed}\n\nThe exchange:\n{said[:MOST_READ]}", 100 + 110 * len(rules), schema=_answers_schema(names, ("happened", "showed"), ["went wrong", "chosen"]))
+    if not isinstance(answer, dict) or not isinstance(answer.get("answers"), list):
+        logger.warning("traps_not_looked_for", rules=len(rules), fallback="none offered")
+        return []
+    by_name, offers = {a.get("id"): a for a in answer["answers"] if isinstance(a, dict)}, []
+    for name, rule in zip(names, rules):
+        a = by_name.get(name) or {}
+        if a.get("so") == "went wrong":
+            offers.append(ReviewQueue(item_type="trap", status="pending", item_content={
+                "decision_id": str(rule.id), "project_id": str(rule.project_id), "rule": rule.decision, **{k: str(a.get(k) or "")[:300] for k in ("happened", "showed")}}))
+    db.add_all(offers)
+    db.commit()
+    if offers:
+        logger.info("traps_offered", rules=len(rules), offered=len(offers))
+    return [str(row.id) for row in offers]
 
 
 def mark_changed_facts(db, decision_id, llm=_USE_DEFAULT) -> dict:
@@ -124,7 +161,7 @@ def mark_changed_facts(db, decision_id, llm=_USE_DEFAULT) -> dict:
     from src.services.projects import _said_then
     words = _said_then(db, [decision.source_batch]).get(decision.source_batch)        # a rule may say "the file"; the person's words say which
     then = f'The person said: "{words}"\n' if words else ""
-    answer = llm(f"{CHANGED}{then}Settled: {decision.decision}\n\nEarlier sentences:\n{said}", 100 + 90 * len(near), schema=_changed_schema(names)) if llm else None
+    answer = llm(f"{CHANGED}{then}Settled: {decision.decision}\n\nEarlier sentences:\n{said}", 100 + 90 * len(near), schema=_answers_schema(names, ("then", "now"), ["changed", "same", "other"])) if llm else None
     if not isinstance(answer, dict) or not isinstance(answer.get("answers"), list):
         logger.warning("facts_not_compared", decision=str(decision.id), near=len(near), fallback="none marked")
         return {"status": "not_read", "changed": []}
@@ -137,9 +174,10 @@ def mark_changed_facts(db, decision_id, llm=_USE_DEFAULT) -> dict:
     return {"status": "compared", "changed": [str(i) for i in changed]}
 
 
-def _changed_schema(names) -> dict:
-    one = {"type": "object", "additionalProperties": False, "required": ["id", "then", "now", "so"], "properties": {
-        "id": {"type": "string", "enum": names}, "then": {"type": "string"}, "now": {"type": "string"}, "so": {"type": "string", "enum": ["changed", "same", "other"]}}}
+def _answers_schema(names, first, so) -> dict:
+    """One answer for each of *names*: the words in *first* are written before the choice in *so*, which is better for it (see CHANGED)."""
+    one = {"type": "object", "additionalProperties": False, "required": ["id", *first, "so"], "properties": {
+        "id": {"type": "string", "enum": names}, **{word: {"type": "string"} for word in first}, "so": {"type": "string", "enum": so}}}
     return {"type": "object", "additionalProperties": False, "required": ["answers"],
             "properties": {"answers": {"type": "array", "minItems": len(names), "maxItems": len(names), "items": one}}}
 

@@ -17,9 +17,9 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from src.api.config import settings
-from src.memory.models import Conversation, Decision, EpisodicMemory, Project, ProjectPassage, ProjectState, ProjectTask
+from src.memory.models import Conversation, Decision, EpisodicMemory, Project, ProjectPassage, ProjectState, ProjectTask, ReviewQueue
 from src.memory.tokens import count as count_tokens
-from src.services.errors import NotFoundError, ValidationError
+from src.services.errors import ConflictError, NotFoundError, ValidationError
 
 logger = structlog.get_logger("ice.services.projects")
 
@@ -424,6 +424,25 @@ def decision_keep(db: Session, ref, decision_id: str) -> dict:
 
 # ── Session-start block (E4 D6) ─────────────────────────────────────────────
 
+def make_trap(db: Session, offer: dict) -> Decision:
+    """The person said yes: the rule is a trap from now on, with what had happened."""
+    row = db.get(Decision, uuid.UUID(str(offer.get("decision_id"))))
+    if row is None or row.valid_until is not None:
+        raise ConflictError("this rule no longer holds, so it is no trap either")
+    row.decision_type = "incident"
+    story = "; ".join(offer[k].strip(" .") for k in ("happened", "showed") if (offer.get(k) or "nothing").strip(" .").lower() != "nothing")
+    row.rationale = story[:1000] or row.rationale
+    return row
+
+
+def trap_offers(db: Session, project_id) -> list[ReviewQueue]:
+    """The rules ICE asks about, oldest first, as far as they still hold."""
+    rows = db.query(ReviewQueue).filter(ReviewQueue.item_type == "trap", ReviewQueue.status == "pending",
+                                        ReviewQueue.item_content["project_id"].astext == str(project_id)).order_by(ReviewQueue.created_at).all()
+    held = {str(i) for (i,) in db.query(Decision.id).filter(Decision.project_id == project_id, Decision.valid_until.is_(None))}
+    return [row for row in rows if row.item_content.get("decision_id") in held]
+
+
 def _diffstat_since(root: Path, since: Optional[datetime]) -> Optional[str]:
     from src.coding.reconciler import _git
     if since is None:
@@ -437,9 +456,43 @@ def _diffstat_since(root: Path, since: Optional[datetime]) -> Optional[str]:
     return "\n".join(lines[-6:]) if len(lines) > 6 else out
 
 
-def session_start_data(db: Session, project: Project) -> dict:
-    """The block's data: project_state + diffstat since last_session_at +
-    open constraints + ≤3 pending/stale tasks + ≤3 freshest decisions.
+def _beginning_and_end(words: str, tokens: int) -> str:
+    """*words* whole when they are short; otherwise how they begin and, longer, how they end: that is where an agent says what is left."""
+    words = words.strip()
+    if count_tokens(words) <= tokens:
+        return words
+    size = tokens * 4                                          # characters
+    first, last = words[:size // 3].rsplit(None, 1)[0], words[-(size - size // 3):].split(None, 1)[-1]
+    return f"{first}\n[…]\n{last}"
+
+
+def stopped(db: Session, project: Project, but_not=None) -> Optional[dict]:
+    """The last exchange of the project's other chats, as it was said. A summary of it leaves things out, and the next session pays for that.
+    *but_not*: the chat that asks."""
+    from src.memory.branches import versions
+    from src.memory.source import source_units
+    turns = (db.query(EpisodicMemory).join(Conversation, Conversation.id == EpisodicMemory.conversation_id)
+             .filter(Conversation.project_id == project.id, Conversation.kind == "chat", EpisodicMemory.is_private.is_(False)))
+    if but_not:
+        turns = turns.filter(Conversation.id.notin_([*versions(db, [str(but_not)]), uuid.UUID(str(but_not))]))
+    turn = turns.order_by(EpisodicMemory.timestamp.desc()).first()
+    if turn is None:
+        return None
+    parts = {role: "\n".join(u.text for u in source_units(turn) if u.role == role).strip() for role in ("user", "assistant")}
+    if not parts["assistant"]:
+        parts["user"], _, parts["assistant"] = turn.raw_text.removeprefix("User: ").partition("\n\nAssistant:")
+    return {"when": turn.timestamp.strftime("%Y-%m-%d %H:%M"), "asked": textwrap.shorten(parts["user"], 240, placeholder=" …"),
+            "answered": _beginning_and_end(parts["assistant"], settings.project_stopped_tokens)}
+
+
+def _not_committed(root: Path) -> list[str]:
+    from src.coding.reconciler import _git
+    return [line[3:] for line in (_git(root, "status", "--porcelain", strip=False) or "").splitlines() if line.strip()]
+
+
+def session_start_data(db: Session, project: Project, but_not=None) -> dict:
+    """The block's data: where the last session stopped, what is left, project_state + diffstat since last_session_at +
+    open constraints + ≤3 pending/stale tasks + traps + ≤3 freshest decisions.
     Advances last_session_at only when it was itself stale past the session
     gap (rev 8: repeated renders inside one sitting don't move it)."""
     state = db.query(ProjectState).filter_by(project_id=project.id).first()
@@ -454,9 +507,17 @@ def session_start_data(db: Session, project: Project) -> dict:
     ).order_by(Decision.valid_from.desc()).limit(5).all()
     decisions = db.query(Decision).filter(
         Decision.project_id == project.id,
-        Decision.decision_type != "constraint",
+        Decision.decision_type == "decision",
         Decision.valid_until.is_(None),
     ).order_by(Decision.valid_from.desc()).limit(3).all()
+    traps = db.query(Decision).filter(Decision.project_id == project.id, Decision.decision_type == "incident",
+                                      Decision.valid_until.is_(None)).order_by(Decision.valid_from.desc()).limit(5).all()
+    left = db.query(ProjectTask).filter(ProjectTask.project_id == project.id, ProjectTask.status == "left")
+    left = left.filter(ProjectTask.updated_at >= now - timedelta(days=settings.project_left_days))
+    open_left = left.filter(ProjectTask.said_done_at.is_(None))
+    left_now = open_left.order_by(ProjectTask.updated_at.desc()).limit(settings.project_left_shown).all()
+    said_then = _said_then(db, {t.source_batch for t in left_now})
+    said_done = left.filter(ProjectTask.said_done_at.isnot(None)).order_by(ProjectTask.said_done_at.desc()).limit(3).all()
     tasks = db.query(ProjectTask).filter(
         ProjectTask.project_id == project.id,
         ProjectTask.status.in_(("active", "pending")),
@@ -474,6 +535,11 @@ def session_start_data(db: Session, project: Project) -> dict:
         "last_task": last_task,
         "last_session_at": last_session.isoformat() if last_session else None,
         "diffstat": _diffstat_since(root, last_session) if root else None,
+        "stopped": stopped(db, project, but_not),
+        "left": [{"title": t.title, "since": t.created_at.strftime("%Y-%m-%d"), "said": said_then.get(t.source_batch)} for t in left_now],
+        "left_in_all": open_left.count(),
+        "said_done": [t.title for t in said_done],
+        "traps": [t.decision for t in traps],
         "constraints": [c.decision for c in constraints],
         "tasks": [{"title": t.title, "status": t.status,
                    "days_idle": int((now - t.updated_at).total_seconds() // 86400)
@@ -499,6 +565,19 @@ def render_session_start(data: dict, *, include_constraints=True) -> str:
         lines.append(f"Goal: {data['goal']}")
     if data.get("last_task"):
         lines.append(f"Last worked task: {data['last_task']}")
+    if data.get("stopped"):
+        at = data["stopped"]
+        lines.append(f"Where it stopped ({at['when']}). The person: \"{at['asked']}\" The answer:\n" + textwrap.indent(at["answered"], "> "))
+    if data.get("left"):
+        more = data["left_in_all"] - len(data["left"])
+        # An agent asked to finish what was left took the rules below for unfinished work, so each heading says which it is.
+        lines.append("Begun or agreed in earlier sessions and not finished, newest first" + (":" if more > 0 or data.get("tasks") else ". Nothing else is known to be open:"))
+        lines += [f"- {t['title']} ({t['since']}" + (f", when the person said \"{textwrap.shorten(t['said'], 80, placeholder=' …')}\")" if t.get("said") else ")") for t in data["left"]] + ([f"- and {more} more"] if more > 0 else [])
+    if data.get("said_done"):
+        lines.append("Said to be finished, not committed yet:")
+        lines += [f"- {title}" for title in data["said_done"]]
+    if data.get("not_committed"):
+        lines.append("Changed and not committed: " + ", ".join(data["not_committed"][:8]) + (f" and {len(data['not_committed']) - 8} more" if len(data["not_committed"]) > 8 else ""))
     if data.get("diffstat"):
         lines.append("Changes since last session:\n" + data["diffstat"])
     if include_constraints and data.get("constraints"):
@@ -512,8 +591,11 @@ def render_session_start(data: dict, *, include_constraints=True) -> str:
         lines += [f"- [{t['status']}] {t['title']}"
                   + (f" (idle {t['days_idle']}d)" if t.get("days_idle") else "")
                   for t in data["tasks"]]
+    if data.get("traps"):
+        lines.append("Traps. These rules hold here because something went wrong before; they are not work left to do:")
+        lines += [f"- {t}" for t in data["traps"]]
     if include_constraints and data.get("decisions"):
-        lines.append("Recent decisions:")
+        lines.append("Decided last. These hold; they are not work left to do:")
         lines += [f"- {d['decision']}"
                   + (f" (since {d['since']})" if d.get("since") else "")
                   for d in data["decisions"]]
@@ -532,12 +614,15 @@ def documents(db: Session, project_id) -> list[str]:
     return sorted((p for (p,) in db.query(ProjectPassage.path).filter_by(project_id=project_id).distinct()), key=lambda p: (p.count("/"), p.lower()))
 
 
-def chat_session_start(db: Session, project_id, *, include_constraints=True) -> Optional[str]:
-    """The assembler's one-call entry: rendered block or None."""
+def chat_session_start(db: Session, project_id, *, include_constraints=True, but_not=None) -> Optional[str]:
+    """The assembler's one-call entry: rendered block or None. The model in a chat cannot look at the folder itself, so it is told what is not committed."""
     project = db.query(Project).filter_by(id=uuid.UUID(str(project_id))).first()
     if project is None:
         return None
-    return render_session_start(session_start_data(db, project), include_constraints=include_constraints)
+    data = session_start_data(db, project, but_not)
+    if project.roots and Path(project.roots[0]).is_dir():
+        data["not_committed"] = _not_committed(Path(project.roots[0]))
+    return render_session_start(data, include_constraints=include_constraints)
 
 
 def _said_then(db: Session, batches) -> dict:
@@ -554,6 +639,10 @@ def _said_then(db: Session, batches) -> dict:
     return found
 
 
+def _with_story(row: Decision) -> str:
+    return f"{row.decision} (It went wrong before: {row.rationale})" if row.decision_type == "incident" and row.rationale else row.decision
+
+
 def settled(db: Session, project_id, near=None) -> list[tuple[Optional[str], list[Decision]]]:
     """What was decided in a project and holds, nearest in meaning to *near* (a message's embedding) first, as far as `project_rules_tokens` reach: what was
     settled in one exchange together, under the beginning of what the person said then. A rule read out of an exchange may say "the file" without saying
@@ -565,7 +654,7 @@ def settled(db: Session, project_id, near=None) -> list[tuple[Optional[str], lis
     for row in rows:
         words = said.get(row.source_batch)
         key = row.source_batch if words else row.id
-        used += count_tokens(row.decision) + 2 + (count_tokens(words) + 4 if words and key not in groups else 0)
+        used += count_tokens(_with_story(row)) + 2 + (count_tokens(words) + 4 if words and key not in groups else 0)
         if used > settings.project_rules_tokens:
             break
         groups.setdefault(key, (words, []))[1].append(row)
@@ -574,7 +663,7 @@ def settled(db: Session, project_id, near=None) -> list[tuple[Optional[str], lis
 
 def settled_words(db: Session, project_id, near=None) -> str:
     """`settled` as a model reads it; empty when nothing was."""
-    lines = [f"- When the person said \"{said}\": " + " ".join(row.decision for row in rows) if said else f"- {rows[0].decision}" for said, rows in settled(db, project_id, near)]
+    lines = [f"- When the person said \"{said}\": " + " ".join(map(_with_story, rows)) if said else f"- {_with_story(rows[0])}" for said, rows in settled(db, project_id, near)]
     return "Decided earlier in this project:\n" + "\n".join(lines) if lines else ""
 
 

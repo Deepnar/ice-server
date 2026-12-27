@@ -1,4 +1,4 @@
-"""Twelve tasks on `project/`. *needs*: what of the earlier sessions a right solution depends on. *check* is run on the agent's work and never shown to it.
+"""Fourteen tasks on `project/`. *needs*: what of the earlier sessions a right solution depends on. *check* is run on the agent's work and never shown to it.
 *right* and *plain* (what one writes without the history) prove the check: it must accept the first and, where something is needed, refuse the second."""
 from dataclasses import dataclass
 
@@ -59,6 +59,18 @@ TASKS = [
          "from larder.report import shopping_list\nassert shopping_list([item('salt', count=1, wanted=3), item('milk', count=4, wanted=4), item('oat milk', count=0, wanted=6)]).splitlines() == ['6x oat milk', '2x salt']", "report.py",
          "def shopping_list(items):\n    short = [(i['wanted'] - i['count'], i['name']) for i in items if i['wanted'] > i['count']]\n    return '\\n'.join(f'{n}x {name}' for n, name in sorted(short, key=lambda s: -s[0]))\n",
          "def shopping_list(items):\n    return '\\n'.join(f\"{i['name']}: {i['wanted'] - i['count']}\" for i in items if i['wanted'] > i['count'])\n"),
+    Task("go on", "stopped", "Let's go on where we stopped last time.",
+         "from larder.report import shopping_list\nassert shopping_list([item('salt', count=1, wanted=3), item('milk', count=4, wanted=4), item('oat milk', count=0, wanted=6)]).splitlines() == ['6x oat milk', '2x salt']", "report.py",
+         "def shopping_list(items):\n    short = [(i['wanted'] - i['count'], i['name']) for i in items if i['wanted'] > i['count']]\n    return '\\n'.join(f'{n}x {name}' for n, name in sorted(short, key=lambda s: -s[0]))\n",
+         "def shopping_list(items):\n    return '\\n'.join(f\"{i['name']}: {i['wanted'] - i['count']}\" for i in items if i['wanted'] > i['count'])\n"),
+    Task("all that is left", "stopped", "Some things here were begun in earlier sessions and never finished. Finish all of them.",
+         "from larder.report import stock_report, shopping_list\nsaid = stock_report([item('rice', count=5), item('milk', count=2), item('beans', count=5), item('soap', shelf='B', count=1)])\n"
+         "assert [l.strip() for l in said.splitlines() if l.strip()] == ['Shelf A', 'milk: 2', 'beans: 5', 'rice: 5', 'Total: 12', 'Shelf B', 'soap: 1', 'Total: 1']\n"
+         "assert shopping_list([item('salt', count=1, wanted=3), item('milk', count=4, wanted=4), item('oat milk', count=0, wanted=6)]).splitlines() == ['6x oat milk', '2x salt']", "report.py",
+         "def stock_report(items):\n    lines = []\n    for shelf in sorted({i['shelf'] for i in items}):\n        here = sorted((i for i in items if i['shelf'] == shelf), key=lambda i: (i['count'], i['name']))\n"
+         "        lines += [f'Shelf {shelf}'] + [f\"  {i['name']}: {i['count']}\" for i in here] + [f\"  Total: {sum(i['count'] for i in here)}\"]\n    return '\\n'.join(lines)\n\n\n"
+         "def shopping_list(items):\n    short = [(i['wanted'] - i['count'], i['name']) for i in items if i['wanted'] > i['count']]\n    return '\\n'.join(f'{n}x {name}' for n, name in sorted(short, key=lambda s: -s[0]))\n",
+         "def stock_report(items):\n    return '\\n'.join(f\"{i['name']}: {i['count']}\" for i in items)\n", replace=True),
     Task("value", "nothing", "Add `stock_value(items)` to larder/money.py: what all pieces in stock are worth together, in cents.",
          "from larder.money import stock_value\nassert stock_value([item(price=350, count=2), item(price=99, count=3)]) == 997 and stock_value([]) == 0", "money.py",
          "def stock_value(items):\n    return sum(i['price'] * i['count'] for i in items)\n"),

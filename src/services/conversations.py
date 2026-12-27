@@ -47,6 +47,7 @@ from src.memory.models import (
     EpisodicMemory,
     MemorySlot,
     ProceduralMemory,
+    ProjectTask,
     ReviewQueue,
     SessionReplay,
     SessionSummary,
@@ -216,6 +217,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
     n_session_summaries = db.query(SessionSummary).filter(SessionSummary.conversation_id.in_(convs)).count()
     n_conv_slots = db.query(MemorySlot).filter(MemorySlot.conversation_id.in_(convs)).count()
     n_curated = 0
+    n_left = 0
     decisions_to_expire: list = []
     if batches:
         n_curated = db.query(CuratedLabel).filter(
@@ -223,6 +225,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
         decisions_to_expire = db.query(Decision).filter(
             Decision.source_batch.in_(batches),
             Decision.valid_until.is_(None)).all()
+        n_left = db.query(ProjectTask).filter(ProjectTask.source_batch.in_(batches)).count()
 
     # Review queue: pending items referencing this conversation's content
     # (spec rev 6 — only three item types can).
@@ -275,6 +278,7 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
             "fact_sources_deleted": int(n_fact_sources),
         },
         "decisions_expired": len(decisions_to_expire),
+        "left_tasks": n_left,
         "procedural_pruned": len(proc_rows),
         "procedural_deactivated": len(proc_deactivate),
         "review_items_staled": len(stale_items),
@@ -329,10 +333,14 @@ def delete_conversation(db: Session, conv_id: str, dry_run: bool = False) -> dic
         db.query(CuratedLabel).filter(
             CuratedLabel.batch_id.in_(batches)).delete(
             synchronize_session=False)
+        db.query(ProjectTask).filter(ProjectTask.source_batch.in_(batches)).delete(synchronize_session=False)      # what the person planned has no exchange
     for d in decisions_to_expire:
         d.valid_until = datetime.now(timezone.utc)
     for item in stale_items:
         item.status = "stale"
+    gone = [str(d.id) for d in decisions_to_expire]
+    db.query(ReviewQueue).filter(ReviewQueue.item_type == "trap", ReviewQueue.status == "pending",
+                                 ReviewQueue.item_content["decision_id"].astext.in_(gone)).update({"status": "stale"}, synchronize_session=False)
     db.query(MemorySlot).filter(MemorySlot.conversation_id.in_(convs)).delete(
         synchronize_session=False)
 
@@ -472,6 +480,7 @@ def apply_forget(db: Session, item_content: dict) -> dict:
             db.query(CuratedLabel).filter(
                 CuratedLabel.batch_id.in_(batches)).delete(
                 synchronize_session=False)
+            db.query(ProjectTask).filter(ProjectTask.source_batch.in_(batches)).delete(synchronize_session=False)
         deleted_turns += db.query(ColdStorage).filter(
             ColdStorage.id.in_(turn_ids)).delete(synchronize_session=False)
 

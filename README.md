@@ -125,7 +125,7 @@ This gives Claude Code, Codex, OpenCode and Pi the same memory, each through its
 `ice disconnect` takes it out). They have it inside T3 Code too, in the Code tab of the Claude app and in the ChatGPT app's Codex: all of these use your own settings. Any other agent that speaks MCP takes the address
 `http://localhost:8000/mcp` (streamable HTTP).
 
-- **The agent asks when it needs to.** ICE puts nothing into its prompt by itself. An agent sends its whole prompt again at every step, so an answer holds at most
+- **The agent asks when it needs to**, and once before its first change in a project. ICE puts nothing into its prompt by itself. An agent sends its whole prompt again at every step, so an answer holds at most
   4,000 tokens unless the agent asks for more (the setting `agent_memory_tokens`), and the tools together take about 1,000.
 - What it can do: look something up (`ice_context`), the story of one thing or decision (`ice_why`), what was said last (`ice_recent`), where something is
   defined (`ice_where`), keep a note you asked for (`ice_remember`), and read or add to a project's rules, decisions and tasks (`ice_project`). A project is
@@ -136,6 +136,9 @@ This gives Claude Code, Codex, OpenCode and Pi the same memory, each through its
 - **The project's own documents** are found too: README, `docs/`, rules for agents, in Markdown, reStructuredText, AsciiDoc or Org. ICE reads them again when they change, says from which file and line something comes, and never changes them.
 - **What you settle is noticed.** When you and an agent agree how something is to be done from now on, in a session or in a commit message, ICE keeps it as a decision of that project, with its reason.
   A later decision that contradicts it takes its place; the old one stays in the history and can be brought back. No special words are needed.
+- **The next session starts where the last one stopped.** Asked to go on, an agent gets the last answer as it was said, and what was begun in earlier sessions and never finished. ICE notices both by
+  itself. An agent saying "done" does not take a thing off that list; your commit does, or you (`/tasks`).
+- **Traps.** When a rule came out of something that went wrong, ICE asks you in `/traps` whether to add it to the project's traps, with what had happened. The rule holds either way.
 - **Your code**: `ice code add ~/projects/shop` lets ICE read that folder, never change it. ICE then knows where everything in it is defined, follows your commits and edits, and
   keeps that project's rules and decisions with it. It reads Python, TypeScript, JavaScript, Go, Rust, Java, C, C++ and C#; what `.gitignore` leaves out is left out here too.
 - **It cannot delete, approve or change settings.** Everything ICE can do is at `/mcp/all`, about 3,000 tokens of tools, for an agent you want to look after ICE itself.

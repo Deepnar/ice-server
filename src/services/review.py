@@ -85,6 +85,10 @@ def approve(db: Session, item_id: str, *, keep_edge_ids: Optional[list[str]] = N
             agent_run_id=item.item_content.get("agent_run_id"),
         )
 
+    elif item.item_type == "trap":
+        from src.services import projects as projects_svc
+        projects_svc.make_trap(db, item.item_content or {})
+
     elif item.item_type == "forget_request":
         # C10/C11 arm: /forget queues, approval applies — turn deletes +
         # journaled edge expiries live in the conversations service.

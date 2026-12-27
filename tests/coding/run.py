@@ -1,16 +1,17 @@
-"""Does ICE's memory help a coding agent? The same agent and model do the twelve tasks of tasks.py in different situations; hidden checks say what was finished rightly.
+"""Does ICE's memory help a coding agent? The same agent and model do the fourteen tasks of tasks.py in different situations; hidden checks say what was finished rightly.
 
     python -m tests.coding.run fill FOLDER                 give a running, empty ICE the earlier sessions (then wait until GET /background shows nothing waiting)
     python -m tests.coding.run do FOLDER SITUATION...      do what is not done yet; stop it at any time
     python -m tests.coding.run show FOLDER                 the table
 
 nothing   the agent has the project and nothing else
-asks      ICE is connected as `ice connect` does it: tools at /mcp and the skill; the agent decides whether to ask. It cannot keep notes: one run would help the next
+asks      ICE is connected as `ice connect` does it: tools at /mcp and the skill; the agent decides whether to ask. It cannot use ice_remember
 given     ICE's memory for the task stands in front of it, as a hook would put it there; no tools
 file      the same knowledge as an AGENTS.md kept by hand: what a careful person can do without ICE
 
 ICE is at ICE_URL (http://localhost:8017). The agent is Codex with a model in Ollama (AGENT_MODEL, inkling-2-mini:26b-a5b), in a box (bubblewrap) that holds the programs of this computer, the project and a new home folder,
-nothing else: no settings of the person's, no other runs, not this test. Its commands have no internet. Repeats: TIMES (2).
+nothing else: no settings of the person's, no other runs, not this test. Its commands have no internet. Repeats: TIMES (2). ONLY="go on,value" does just those tasks. BEFORE_EACH="…": a command that puts
+ICE's memory back as it was, because the agent writes into it too and the next try would read that.
 """
 import json
 import os
@@ -153,11 +154,13 @@ def main(what, folder, *situations):
     if what == "show":
         return show(folder)
     for time_no in range(int(os.environ.get("TIMES", 2))):
-        for task in TASKS:
+        for task in [t for t in TASKS if t.name in os.environ.get("ONLY", t.name).split(",")]:
             for situation in situations or SITUATIONS:      # all situations of a task one after another, so that none has the cooler hour
                 key = f"{situation}|{task.name}|{time_no}"
                 if key in results(folder):
                     continue
+                if before := os.environ.get("BEFORE_EACH"):
+                    subprocess.run(before, shell=True, check=True)
                 result = do(folder, situation, task, time_no)
                 (folder / "results.part").write_text(json.dumps(results(folder) | {key: result}, indent=1))
                 os.replace(folder / "results.part", folder / "results.json")

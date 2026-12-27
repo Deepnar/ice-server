@@ -51,7 +51,7 @@ def test_every_exchange_is_read_and_only_what_holds_from_now_on_is_kept(shop, mo
     read = []
 
     def model(answer):
-        return lambda prompt, _tokens, schema: read.append(prompt.split("The exchange:\n")[1]) or answer
+        return lambda prompt, _tokens, schema: (read.append(prompt.split("The exchange:\n")[1]) or answer) if prompt.startswith(it.PROMPT) else None     # traps: not here
     rules = [{"rule": "Crates are numbered K26-001.", "why": "short", "files": ["crates.py"]}, {"rule": "Again from 001 each January.", "why": "", "files": []}, {"rule": " ", "why": "", "files": []}]
     said = "User: crates need a number\n\nAssistant: K26-001, again from 001 each January."
     assert [r["status"] for r in it.run_decision_extraction(db, pid, said, when=NOW, llm=model({"outcome": "from now on", "rules": rules}))["rules"]] == ["recorded", "recorded"]
@@ -191,3 +191,47 @@ def test_the_note_stands_beside_the_fact():
     assert show() == "[Fact; user, asserted; 2026-05-01; current] She wants tabs."
     settled = Row(decision="The file uses semicolons.", valid_from=NOW + timedelta(days=5))
     assert show(settled=settled) == "[Fact; user, asserted; 2026-05-01; changed 2026-05-06] She wants tabs. (since then settled instead: The file uses semicolons.)"
+
+
+def went_wrong(*so):
+    return lambda _prompt, _tokens, schema: {"answers": [{"id": f"R{n}", "happened": "the price run copied zeros", "showed": "half the shelf was free", "so": word} for n, word in enumerate(so, 1)]}
+
+
+def test_a_rule_that_came_out_of_a_mistake_is_offered_as_a_trap_once_and_holds_either_way(shop):
+    db, pid = shop
+    zero, plain = add(db, pid, "A price of 0 means not known.", towards())["id"], add(db, pid, "Dates are written year first.", towards(0, 9))["id"]
+    offered = it.offer_traps(db, [zero, plain, None], "User: why is it free?", went_wrong("went wrong", "chosen"))
+    assert len(offered) == 1 and it.offer_traps(db, [zero], "again", lambda *_a, **_k: pytest.fail("asked twice")) == []
+    assert "went wrong" not in projects.settled_words(db, pid) and "A price of 0" in projects.settled_words(db, pid)
+    assert review.approve(db, offered[0]) == {"status": "approved"}
+    assert "A price of 0 means not known. (It went wrong before: the price run copied zeros; half the shelf was free)" in projects.settled_words(db, pid)
+    assert [d["type"] for d in projects.decisions_list(db, pid, "incident")] == ["incident"] and projects.trap_offers(db, pid) == []
+
+
+def test_a_rule_that_no_longer_holds_is_not_asked_about(shop):
+    from src.services.errors import ConflictError
+    db, pid = shop
+    old = add(db, pid, "Tabs.", towards())["id"]
+    offered = it.offer_traps(db, [old], "x", went_wrong("went wrong"))
+    add(db, pid, "Semicolons.", towards(0.6), answers=[AGAINST], days=1)
+    assert projects.trap_offers(db, pid) == []
+    with pytest.raises(ConflictError):
+        review.approve(db, offered[0])
+    db.rollback()
+
+
+def test_the_command_shows_the_traps_and_asks_about_the_new_ones(shop):
+    from src.api import chat_commands
+    db, pid = shop
+    conv = Conversation(id=uuid.uuid4(), project_id=pid)
+    db.add(conv)
+    db.commit()
+    a, b = (add(db, pid, words, vector)["id"] for words, vector in (("One.", towards()), ("Two.", towards(0, 9))))
+    it.offer_traps(db, [a, b], "x", went_wrong("went wrong", "went wrong"))
+    asked = chat_commands._traps(db, conv, "", "", None)
+    assert asked["outcome"] == "asked" and len(asked["ask"]["options"]) == 2 and "No traps yet." in asked["text"]
+    chat_commands._yes(db, conv, "1", "", None)
+    db.expire_all()
+    assert [db.get(Decision, uuid.UUID(i)).decision_type for i in (a, b)] == ["incident", "decision"]
+    assert sorted(r.status for r in db.query(ReviewQueue).filter_by(item_type="trap")) == ["approved", "rejected"]
+    assert "One. — the price run copied zeros" in chat_commands._traps(db, conv, "", "", None)

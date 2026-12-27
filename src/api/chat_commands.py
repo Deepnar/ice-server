@@ -391,7 +391,7 @@ def _goal(db, conv, args, below, scope):
 
 def _open_tasks(db, conv) -> list[dict]:
     """Oldest first, so that a number means the same task until one is finished."""
-    return sorted((t for t in projects_svc.task_list(db, conv.project_id) if t["status"] in ("pending", "active")), key=lambda t: t["created_at"])
+    return sorted((t for t in projects_svc.task_list(db, conv.project_id) if t["status"] in ("pending", "active", "left")), key=lambda t: t["created_at"])
 
 
 def _tasks(db, conv, args, below, scope):
@@ -406,7 +406,31 @@ def _tasks(db, conv, args, below, scope):
     if args:
         projects_svc.task_add(db, conv.project_id, args)
         return _done(f"Task added: {args}")
-    return "**Open tasks**\n" + "\n".join(f"{n}. {t['title']}{' (started)' if t['status'] == 'active' else ''}" for n, t in enumerate(tasks, 1)) if tasks else "No open tasks."
+    return "**Open tasks**\n" + "\n".join(f"{n}. {t['title']}{ {'active': ' (started)', 'left': ' (left open)'}.get(t['status'], '')}" for n, t in enumerate(tasks, 1)) if tasks else "No open tasks."
+
+
+def _traps(db, conv, args, below, scope):
+    if args:
+        got = projects_svc.decision_add(db, conv.project_id, args, below, "incident")
+        return _done("That was already recorded." if got["status"] == "duplicate" else "Added to the traps.")
+    rows = projects_svc.decisions_list(db, conv.project_id, "incident")
+    text = "**Traps: what went wrong here before**\n" + "\n".join(f"- {d['decision']}{' — ' + _short(d['rationale'], 200) if d['rationale'] else ''}" for d in rows) if rows else "No traps yet."
+    offers = [str(row.id) for row in projects_svc.trap_offers(db, conv.project_id)][:9]
+    if not offers:
+        return text
+    about = [db.get(ReviewQueue, uuid.UUID(i)).item_content for i in offers]
+
+    def yes(db, chosen):
+        for n, item in enumerate(offers, 1):
+            (review_svc.approve if n in chosen else review_svc.reject)(db, item)
+        return f"Added {len(chosen)} to the traps."
+
+    def no(db):
+        for item in offers:
+            review_svc.reject(db, item)
+    options = [f"{_short(c['rule'], 160)} — {_short(c['happened'], 120)}" for c in about]
+    return _asked(conv, text + "\n\nICE noticed that these came out of something that went wrong. They hold either way:\n" + "\n".join(f"{n}. {o}" for n, o in enumerate(options, 1)),
+                  "Add to the traps?", yes, no, options)
 
 
 def _decide(kind: str):
@@ -486,6 +510,7 @@ COMMANDS = (
             lambda db, conv: [(f"done {n}", t["title"]) for n, t in enumerate(_open_tasks(db, conv), 1)], in_project=True, opens="project"),
     Command("decisions", "What was decided, or add one with its reason on the next line", _decide("decision"), "[a decision]", "project", in_project=True, opens="project"),
     Command("rules", "What everyone working on this project must respect", _decide("constraint"), "[a rule]", "project", in_project=True),
+    Command("traps", "What went wrong here before, or add one with what happened on the next line", _traps, "[what to look out for]", "project", in_project=True, opens="project"),
     Command("import-chats", "Chats from other assistants: how far the import is", _import, group="ice", opens="import"),
     Command("background", "What ICE is doing by itself", _background, "[now]", "ice", lambda db, conv: [("now", "do what waits now")], opens="background"),
     Command("doctor", "What works and what is missing", _doctor, group="ice"),

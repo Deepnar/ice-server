@@ -735,7 +735,7 @@ async def _chat_turn(request, background_tasks, db, only_memory):
         if new_sitting:
             session_start_text = await asyncio.to_thread(
                 projects_svc.chat_session_start, db, scope["project_id"],
-                include_constraints=False)
+                include_constraints=False, but_not=conversation_id)
             log.info("project_session_start",
                      project_id=scope["project_id"],
                      rendered=bool(session_start_text))

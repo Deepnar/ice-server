@@ -543,7 +543,9 @@ class ProjectTask(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id"), nullable=False)
     title = Column(Text, nullable=False)
-    status = Column(Text, nullable=False, default="pending")  # pending|active|done|dropped
+    status = Column(Text, nullable=False, default="pending")  # pending|active|done|dropped, or left: ICE noticed it was not finished (workers/open_work.py)
+    source_batch = Column(UUID(as_uuid=True), nullable=True)      # the exchange it was left in
+    said_done_at = Column(DateTime(timezone=True), nullable=True) # the assistant said it is finished; a commit or the person closes it
     commit_hashes = Column(ARRAY(Text), default=[])
     files_changed = Column(ARRAY(Text), default=[])
     created_at = Column(DateTime(timezone=True), default=utcnow)

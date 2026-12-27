@@ -174,6 +174,10 @@ def reconcile_project(db, project_id=None, force_full: bool = False) -> dict:
         commits = [c.strip() for c in (rev_list or "").splitlines() if c.strip()] \
             or [head]
 
+    from src.workers.open_work import close_committed
+    if last and (committed := _git(root, "log", "-1", "--format=%cI", head)):
+        close_committed(db, project.id, datetime.fromisoformat(committed))
+
     # D5 step 3: link the range's commits to the active task (active =
     # status 'active', else the most recent pending).
     task = (db.query(ProjectTask)
@@ -202,8 +206,9 @@ def reconcile_project(db, project_id=None, force_full: bool = False) -> dict:
         if not msg:
             continue
         if runtime is not None:
-            runtime.enqueue("decision_extract", project_id=str(project.id),
-                            text_content=msg, origin=f"commit:{commit[:12]}", when=_git(root, "log", "-1", "--format=%cI", commit))
+            about = dict(project_id=str(project.id), text_content=msg, origin=f"commit:{commit[:12]}", when=_git(root, "log", "-1", "--format=%cI", commit))
+            runtime.enqueue("decision_extract", **about)
+            runtime.enqueue("open_work", **about)
             queued_msgs += 1
         else:
             logger.info("commit_message_not_read", reason="no runtime", commit=commit[:12])

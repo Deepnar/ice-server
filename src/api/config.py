@@ -210,6 +210,12 @@ class Settings(BaseSettings):
     decision_duplicate_threshold: float = 0.95
     # What was decided in a project goes with every message in it, nearest in meaning first, up to this many tokens.
     project_rules_tokens: int = 800
+    # "Where it stopped": of the last session's final answer, at most this much, word for word: its beginning and its end.
+    project_stopped_tokens: int = 250
+    project_left_shown: int = 5
+    project_left_days: int = 30       # nobody touched it for so long: kept, not shown
+    # Alike by this much, a thing left open is one noted before, in newer words. "On Safari" and "on Firefox" are 0.89 alike.
+    open_work_same_threshold: float = 0.9
     # E11: pull-based working-tree freshness on code-graph reads. The kill
     # switch restores commit-fresh behavior; the min interval bounds git-status
     # frequency under a burst of agent reads (at most one check per window).
