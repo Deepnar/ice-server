@@ -1,4 +1,4 @@
-"""After a restart: exchanges that were stored but never processed, and an import that was cut off.
+"""After a restart: exchanges that were stored but never processed, and an import or a document that was cut off.
 
 The queue of exchanges waiting for their facts and summary lives in memory. A restart (an update, a power cut) empties it, and the store is
 then the only place that knows: a stored exchange nobody has evaluated has no `lossless_flag`. Running one twice is harmless, every
@@ -6,7 +6,7 @@ stage keeps its own key.
 """
 import structlog
 
-from src.memory.models import Conversation, EpisodicMemory, ImportRun
+from src.memory.models import Conversation, Document, EpisodicMemory, ImportRun
 from src.memory.source import source_units
 
 logger = structlog.get_logger("ice.workers.recovery")
@@ -22,6 +22,9 @@ def requeue_unprocessed(db_factory, runtime) -> int:
         for (import_id,) in db.query(ImportRun.id).filter(ImportRun.status == "running"):
             runtime.enqueue("import_replay", import_id=str(import_id), seq=0)
             logger.warning("import_continues_after_a_restart", import_id=str(import_id))
+        for (document_id,) in db.query(Document.id).filter(Document.status.in_(("pending", "ingesting")), Document.kind == "document").order_by(Document.created_at):
+            runtime.enqueue("ingest_document", document_id=str(document_id))      # what was already read stays read
+            logger.warning("document_continues_after_a_restart", document=str(document_id))
         for row in reversed(rows):
             said = {u.role: u.text for u in source_units(row)}
             runtime.enqueue("post_flight", batch_id=str(row.batch_id), prompt=said.get("user", ""), response=said.get("assistant", ""),

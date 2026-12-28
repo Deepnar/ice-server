@@ -164,6 +164,24 @@ def test_exchanges_left_by_a_restart_are_processed(db):
     assert queued[0][0] == "post_flight" and queued[0][1]["batch_id"] == str(late.batch_id) and queued[0][1]["response"] == "1"
 
 
+def test_documents_left_half_read_by_a_restart_go_on(db):
+    from src.api import db as database
+    from src.memory.models import Conversation, Document
+    from src.workers.recovery import requeue_unprocessed
+    ids = {}
+    for status, kind in (("ingesting", "document"), ("pending", "document"), ("ready", "document"), ("failed", "document"), ("ingesting", "transcript")):
+        conv = Conversation(id=uuid.uuid4(), kind=kind, memory_scope_type="auto")
+        db.add(conv)
+        db.flush()
+        doc = Document(id=uuid.uuid4(), conversation_id=conv.id, filename="a.txt", file_type="txt", kind=kind, origin="upload", sha256=uuid.uuid4().hex, byte_size=1, status=status)
+        db.add(doc)
+        ids[status, kind] = str(doc.id)
+    db.commit()
+    queued = []
+    requeue_unprocessed(database.SessionLocal, type("R", (), dict(enqueue=lambda self, name, **k: queued.append((name, k))))())
+    assert {k["document_id"] for name, k in queued if name == "ingest_document"} == {ids["ingesting", "document"], ids["pending", "document"]}
+
+
 def test_a_server_that_is_never_quiet_still_processes_what_waited(monkeypatch):
     from src.api.config import settings
     from src.workers import runtime as R
